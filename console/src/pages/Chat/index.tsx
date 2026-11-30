@@ -229,6 +229,7 @@ import { RichFileReferenceInputProvider } from "./RichFileReferenceInput";
 import { LongTextPasteInput, LongTextPasteProvider } from "./LongTextPaste";
 import type { ParsedFileReference } from "./fileReferenceFormatting";
 import {
+  captureMessageScrollAnchor,
   getMessageScroller,
   getUnscrollableHistoryTarget,
   isOldestLoadedMessageVisible,
@@ -4040,6 +4041,7 @@ export default function ChatPage() {
   }, [chatId, historyViewActive]);
   const historyLoadRef = useRef<Promise<void> | null>(null);
   const historyLoadAbortRef = useRef<AbortController | null>(null);
+  const historyLoadFailedRef = useRef(false);
   const historyLoadSessionRef = useRef(chatId);
   const replayRecoveryRef = useRef<AbortController | null>(null);
   const [historyLoadFailed, setHistoryLoadFailed] = useState(false);
@@ -4049,6 +4051,7 @@ export default function ChatPage() {
     historyLoadAbortRef.current?.abort();
     historyLoadAbortRef.current = null;
     historyLoadRef.current = null;
+    historyLoadFailedRef.current = false;
     replayRecoveryRef.current?.abort();
     replayRecoveryRef.current = null;
     historyTurnRowsRef.current = null;
@@ -4097,6 +4100,9 @@ export default function ChatPage() {
               .reverse()
               .find((item) => item.role === "user")?.id
           : undefined;
+      const isLatestTarget =
+        historyMessageWindow.getSnapshot()?.userMessages.slice(-1)[0]
+          ?.messageId === entry.messageId;
       const load = sessionApi
         .loadHistoryAtAnchor(
           sessionId,
@@ -4104,8 +4110,7 @@ export default function ChatPage() {
           boundaryMessageId ?? entry.messageId,
           controller.signal,
           mode,
-          historyMessageWindow.getSnapshot()?.userMessages.slice(-1)[0]
-            ?.messageId === entry.messageId,
+          isLatestTarget,
         )
         .then(({ messages, noMore }) => {
           if (controller.signal.aborted || chatIdRef.current !== sessionId) {
@@ -4116,7 +4121,7 @@ export default function ChatPage() {
             return;
           }
           if (mode === "replace")
-            historyMessageWindow.setCanLoadNewer(sessionId, true);
+            historyMessageWindow.setCanLoadNewer(sessionId, !isLatestTarget);
           if (historyTurnRowsRef.current === null) {
             const messagesApi = chatRef.current?.messages;
             if (messagesApi) {
@@ -4227,9 +4232,10 @@ export default function ChatPage() {
   }, []);
 
   const loadOlderHistory = useCallback(
-    (_target: HTMLElement, accumulate = false) => {
+    (target: HTMLElement, accumulate = false) => {
       const sessionId = chatIdRef.current;
-      if (!sessionId || historyLoadRef.current) return;
+      if (!sessionId || historyLoadRef.current || historyLoadFailedRef.current)
+        return;
       const alreadyInHistory = historyTurnRowsRef.current !== null;
       const messagesApi = chatRef.current?.messages;
       if (!messagesApi) return;
@@ -4280,6 +4286,10 @@ export default function ChatPage() {
             historyMessageWindow.begin({
               sessionId,
               turnRows,
+              initialScrollAnchor:
+                distanceFromBottom(target) > BOTTOM_THRESHOLD_PX
+                  ? captureMessageScrollAnchor(target) ?? undefined
+                  : undefined,
               canLoadOlder: !noMore,
               userMessages: [],
               onLoadOlder: loadOlderHistory,
@@ -4320,12 +4330,14 @@ export default function ChatPage() {
           }
         })
         .catch((error) => {
-          if (error instanceof DOMException && error.name === "AbortError") {
+          if (
+            controller.signal.aborted ||
+            historyLoadSessionRef.current !== sessionId ||
+            (error instanceof DOMException && error.name === "AbortError")
+          ) {
             return;
           }
-          message.error(
-            t("chat.olderHistoryLoadFailed", "Failed to load older messages"),
-          );
+          historyLoadFailedRef.current = true;
           setHistoryLoadFailed(true);
         })
         .finally(() => {
@@ -4343,10 +4355,8 @@ export default function ChatPage() {
     [
       chatId,
       cancelPendingHistoryInteraction,
-      message,
       navigateToHistoryUserMessage,
       restoreLatestHistory,
-      t,
     ],
   );
 
@@ -4376,10 +4386,18 @@ export default function ChatPage() {
     }
     const turnRows = splitHistoryMessagesIntoTurnRows(session.messages);
     if (turnRows.length === 0) return session;
+    const liveScroller = chatMessagesAreaRef.current
+      ? getMessageScroller(chatMessagesAreaRef.current)
+      : null;
+    const initialScrollAnchor =
+      liveScroller && distanceFromBottom(liveScroller) > BOTTOM_THRESHOLD_PX
+        ? captureMessageScrollAnchor(liveScroller) ?? undefined
+        : undefined;
     historyTurnRowsRef.current = turnRows;
     historyMessageWindow.begin({
       sessionId: visibleSessionId,
       turnRows,
+      initialScrollAnchor,
       canLoadOlder: Boolean(
         (
           session as IAgentScopeRuntimeWebUISession & {
@@ -5953,7 +5971,9 @@ export default function ChatPage() {
                       type="text"
                       onClick={() => {
                         const target = chatMessagesAreaRef.current;
-                        if (target) loadOlderHistory(target);
+                        if (!target) return;
+                        historyLoadFailedRef.current = false;
+                        loadOlderHistory(target);
                       }}
                     />
                   </Tooltip>
