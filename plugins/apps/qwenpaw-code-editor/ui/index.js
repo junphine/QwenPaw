@@ -6,6 +6,8 @@
  *   - 快捷访问：系统根 + 用户自定义（📌，右侧 ✕ 可移除，localStorage 持久化）
  *   - 右侧编辑区：语法高亮自动识别（20+ 语言）、Ctrl+S 保存、未保存标记
  *   - 工具栏：刷新 / 新建文件 / 保存
+ *   - 支持 file-browser app 预览：/apps/<id>?path=... 打开即定位到目标文件
+ *     （模块加载时同步捕获 query，绕过宿主 SPA 路由对 query 的重写丢弃）
  * 开发范式同 file-browser / web-terminal：React.createElement + 样式对象 + GitHub Dark。
  */
 (function () {
@@ -34,6 +36,15 @@
   var LS_QUICK_CUSTOM = "qwenpaw-code-editor:quickCustom"; // 用户自定义快捷访问 [{path,label}]（刷新恢复）
   var LS_SIDEBAR = "qwenpaw-code-editor:sidebarWidth"; // 左侧栏宽度（px，刷新恢复）
   var SIDEBAR_DEFAULT = 280;
+
+  // app iframe 预览（file-browser 用 /apps/<id>?path=...&workspace=...&user_id=... 打开本插件）
+  // 时，从 URL query 读目标路径。必须在模块加载时同步读取：宿主 SPA 路由渲染会重写
+  // URL 丢弃 query，等组件挂载后再读就晚了。
+  var URL_FILE_PATH = (function () {
+    try {
+      return new URLSearchParams(window.location.search).get("path") || "";
+    } catch (e) { return ""; }
+  })();
 
   // 左侧栏宽度钳制：最小 180，最大 640，且给右侧编辑区至少留 320px
   function clampSidebarWidth(w, viewportW) {
@@ -617,15 +628,17 @@
 
     // 初始化：status + 根目录 + 恢复缓存（展开链 / 打开文件 / 滚动位置）
     React.useEffect(function () {
-      // 从文件浏览器跳转打开指定文件：file-browser 会把目标路径写入
-      // localStorage（键 qwenpaw-code-editor:externalFile），读完即删。
-      // 说明：宿主 SPA 路由渲染时会重写 URL 丢弃 query，故不用 ?file= 参数。
+      // 从文件浏览器打开指定文件，两种来源（优先级从高到低）：
+      //   1. localStorage 键 qwenpaw-code-editor:externalFile（「编辑」弹层流程），读完即删；
+      //   2. URL query 的 ?path=（app iframe 预览流程，模块加载时已同步捕获到 URL_FILE_PATH）。
+      // 说明：宿主 SPA 路由渲染时会重写 URL 丢弃 query，故 query 需在模块加载时提前读。
       var externalFile = null;
       try {
         externalFile = localStorage.getItem("qwenpaw-code-editor:externalFile");
         if (externalFile) localStorage.removeItem("qwenpaw-code-editor:externalFile");
-        if (externalFile) externalTargetRef.current = externalFile;
       } catch (e) { /* ignore */ }
+      if (!externalFile && URL_FILE_PATH) externalFile = URL_FILE_PATH;
+      if (externalFile) externalTargetRef.current = externalFile;
       fetchJson(API_BASE + "/status")
         .then(function (j) {
           setStatus(j);
@@ -1481,4 +1494,12 @@
       }]);
     } catch (e) { console.error(e); }
   }
+
+  // 暴露 App 组件给其它插件内嵌（file-browser 右键「在代码编辑器中打开」以弹层渲染而非整页跳转）
+  try {
+    if (window.QwenPaw && window.QwenPaw.modules) {
+      window.QwenPaw.modules[PLUGIN_ID] = window.QwenPaw.modules[PLUGIN_ID] || {};
+      window.QwenPaw.modules[PLUGIN_ID].App = App;
+    }
+  } catch (e) { console.error(e); }
 })();

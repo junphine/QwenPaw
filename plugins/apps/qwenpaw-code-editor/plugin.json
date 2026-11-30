@@ -26,6 +26,20 @@
       "category": "developer-tools",
       "entry_page": "/apps/qwenpaw-code-editor",
       "launch_scope": "window"
-    }
+    },
+    "allowed_file_extensions": [],
+    "allowed_mime_types": [
+      "text/*",
+      "application/json",
+      "application/javascript",
+      "application/xml",
+      "application/x-yaml",
+      "application/yaml",
+      "application/toml",
+      "application/x-sh",
+      "application/x-shellscript",
+      "application/sql",
+      "application/x-httpd-php"
+    ]
   }
 }
