@@ -76,10 +76,13 @@ def _build_workflow(nodes, edges):
 
 @pytest.fixture(autouse=True)
 def setup_handlers():
-    """Ensure mock handlers are registered before each test."""
+    """Register mock handlers before each test and restore the real ones after."""
+    from engine import registry as reg
+    saved = dict(reg._REGISTRY)
     _register_test_handlers()
     yield
-    # Cleanup is not needed as tests use isolated registries
+    reg._REGISTRY.clear()
+    reg._REGISTRY.update(saved)
 
 
 class TestSyncCancellation:
@@ -223,7 +226,7 @@ class TestSyncCancellation:
         context = {"user_input": "test"}
         cancel_flag = asyncio.Event()
         execution_id = str(uuid.uuid4())
-        
+
         async def run_with_cancel():
             result = await run_workflow_sync(
                 workflow_id="wf-test",
@@ -233,16 +236,98 @@ class TestSyncCancellation:
                 cancel_check=cancel_flag.is_set,
             )
             return result
-        
+
         task = asyncio.create_task(run_with_cancel())
         # Cancel very quickly, after start but before medium node starts
         await asyncio.sleep(0.05)  # fast node takes 0.1s
         cancel_flag.set()
-        
+
         result = await asyncio.wait_for(task, timeout=5.0)
-        
+
         assert result["success"] is False
         assert result["data"]["status"] == "cancelled"
+
+
+# ── Cancel inside loop containers ───────────────────────────────────
+
+async def _mock_count_handler(ctx):
+    """Body node for loop-cancel tests: counts executions, arms the cancel
+    flag on the third call so the probe fires mid-loop, not before it."""
+    from engine.events import RunEvent, EventType
+    _loop_cancel_state["runs"] += 1
+    if _loop_cancel_state["runs"] >= 3:
+        _loop_cancel_state["flag"].set()
+    ctx.state.context["count"] = ctx.state.context.get("count", 0) + 1
+    yield RunEvent(EventType.NODE_DONE, ctx.node_id, {"trace": {"status": "completed"}})
+
+
+_loop_cancel_state: Dict[str, Any] = {}
+
+
+@pytest.fixture(autouse=True)
+def loop_cancel_state():
+    _loop_cancel_state.clear()
+    _loop_cancel_state["runs"] = 0
+    _loop_cancel_state["flag"] = asyncio.Event()
+    yield
+    _loop_cancel_state.clear()
+
+
+class TestCancelInsideLoop:
+    """A cancel request must not wait for the remaining loop iterations."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("loop_type,config", [
+        ("for_each", {"iterateOver": "items", "loopVariable": "item", "maxIterations": 100}),
+        ("while", {"condition": "{{ count }} < 100", "maxIterations": 100}),
+    ])
+    async def test_cancel_stops_remaining_iterations(self, loop_type, config):
+        from engine.events import EventType  # noqa: F401  (ensures events import path)
+
+        wf = _build_workflow(
+            nodes=[
+                _make_node("start", "start"),
+                _make_node("loop1", loop_type, config),
+                _make_node("end", "end"),
+                _make_node("body1", "mock_count", {"delay": 0}, ),
+            ],
+            edges=[
+                _make_edge("start", "loop1"),
+                _make_edge("loop1", "end"),
+            ],
+        )
+        # Loop body node: mock_count with parentId=loop1
+        wf["nodes"][3]["parentId"] = "loop1"
+        if loop_type == "for_each":
+            wf["nodes"][0]["config"] = {"items": list(range(100))}
+
+        saved_registry = dict(_REGISTRY_FOR_TEST())
+        _REGISTRY_FOR_TEST()["mock_count"] = (_mock_count_handler, None)
+        try:
+            result = await run_workflow_sync(
+                workflow_id="wf-loop-cancel",
+                workflow=wf,
+                context={"items": list(range(100)), "count": 0},
+                cancel_check=_loop_cancel_state["flag"].is_set,
+            )
+        finally:
+            restore_registry(saved_registry)
+
+        assert result["data"]["status"] == "cancelled"
+        # A handful of iterations ran, not all 100.
+        assert _loop_cancel_state["runs"] < 100
+        assert _loop_cancel_state["runs"] >= 3
+
+
+def _REGISTRY_FOR_TEST():
+    from engine import registry as reg
+    return reg._REGISTRY
+
+
+def restore_registry(saved):
+    from engine import registry as reg
+    reg._REGISTRY.clear()
+    reg._REGISTRY.update(saved)
 
 
 if __name__ == "__main__":

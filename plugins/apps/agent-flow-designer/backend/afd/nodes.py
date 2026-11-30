@@ -11,7 +11,8 @@ agent execution helper.
 import asyncio
 import json
 import re
-from datetime import datetime
+import sys
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from engine import (
@@ -35,7 +36,7 @@ from engine.schema import (
 from . import tools
 from .llm_client import _call_agent_chat
 from .routing import _evaluate_router_detailed_async, _resolve_variable_ex
-from .store import _find_workflow, _load_version_from_disk
+from .store import _find_workflow, _is_visible_to,_load_version_from_disk
 from .tools import (
     ToolApprovalRequired,
     _invoke_http_tool,
@@ -44,6 +45,7 @@ from .tools import (
     _resolve_tool_params,
     _resolve_tool_source,
 )
+from engine.paused_db import take_paused_run
 from engine.runner import run_workflow_sync
 
 logger = get_logger(__name__)
@@ -562,9 +564,15 @@ _SUBFLOW_META = NodeTypeDef(
 
 # ── Subflow recursion tracking ───────────────────────────────────────
 
-# Thread-local call stack for detecting recursive subflow calls
-import threading
-_subflow_call_stack = threading.local()
+#: Per-run subflow call chains, keyed by ``state.execution_id``. A single
+#: event loop runs many workflows concurrently on one thread, so a
+#: ``threading.local`` stack would interleave unrelated runs' chains (a run
+#: could see another run's ancestors and false-positive on recursion). Keying
+#: by run keeps the chain scoped to the run that owns it.
+_subflow_call_stacks: Dict[str, List[str]] = {}
+
+#: Maximum subflow nesting depth (counted as target workflows in one chain).
+_MAX_SUBFLOW_DEPTH = 10
 
 # Global registry for mock workflows (used by tests)
 _SUBFLOW_MOCK_REGISTRY: Dict[str, Dict[str, Any]] = {}
@@ -585,55 +593,78 @@ def _clear_mock_registry() -> None:
     _SUBFLOW_MOCK_REGISTRY.clear()
 
 
-def _get_call_stack() -> List[str]:
-    """Get the current subflow call stack."""
-    if not hasattr(_subflow_call_stack, 'stack'):
-        _subflow_call_stack.stack = []
-    return _subflow_call_stack.stack
+def _get_call_stack(execution_id: str) -> List[str]:
+    """Get the subflow call chain of one run (parent, target, parent, ...)."""
+    return _subflow_call_stacks.setdefault(execution_id, [])
 
 
-def _push_call(workflow_id: str) -> None:
-    """Push a workflow ID onto the call stack."""
-    stack = _get_call_stack()
-    stack.append(workflow_id)
+def _push_call(execution_id: str, workflow_id: str) -> None:
+    """Push a workflow ID onto the run's call chain."""
+    _get_call_stack(execution_id).append(workflow_id)
 
 
-def _pop_call() -> None:
-    """Pop a workflow ID from the call stack."""
-    stack = _get_call_stack()
+def _pop_call(execution_id: str) -> None:
+    """Pop a workflow ID from the run's call chain, dropping empty chains."""
+    stack = _subflow_call_stacks.get(execution_id)
     if stack:
         stack.pop()
+        if not stack:
+            _subflow_call_stacks.pop(execution_id, None)
 
 
-def _detect_recursion(target_wf_id: str) -> bool:
-    """Check if calling target_wf_id would cause recursion."""
-    stack = _get_call_stack()
-    return target_wf_id in stack
+def _detect_recursion(execution_id: str, target_wf_id: str) -> Tuple[bool, int]:
+    """Check a planned subflow call against this run's chain.
+
+    Returns ``(would_recurse, depth)``: ``would_recurse`` is True when the
+    target already appears in the chain (a cycle), and ``depth`` is the
+    nesting level the call would reach — each chain level contributes two
+    entries (parent + target), so a linear chain of N targets has 2*(N-1)
+    entries and this call reaches depth N.
+    """
+    stack = _subflow_call_stacks.get(execution_id, [])
+    return target_wf_id in stack, len(stack) // 2 + 1
 
 
 # ── Workflow loading utilities ───────────────────────────────────────
 
-def _load_subflow_workflow(workflow_id: str) -> Optional[Dict[str, Any]]:
-    """Load a workflow by ID, preferring deployed version.
-    
-    This function searches for workflows in the following order:
-    1. Check the global mock registry (for testing)
-    2. Load from disk using the store module
-    3. Return None if not found
+def _load_subflow_workflow(workflow_id: str, owner_id: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+    """Load a workflow for subflow execution; returns ``(workflow, failure)``.
+
+    ``failure`` is ``""`` on success, otherwise one of:
+    ``"not_found"`` — unknown id (also covers disk read errors);
+    ``"not_deployed"`` — the workflow exists but has no deployed version. A
+    subflow may only call a *deployed* snapshot, never the caller's live
+    editing state, which would make a run's behaviour depend on unsaved edits;
+    ``"permission"`` — the workflow belongs to another principal (same
+    visibility rule as :func:`store._is_visible_to`: legacy records without an
+    owner stay visible to everyone).
+
+    The mock registry is exempt from all three checks (tests only).
     """
     # First check the global mock registry
     if workflow_id in _SUBFLOW_MOCK_REGISTRY:
         logger.debug(f"Found mock workflow {workflow_id} in global registry")
-        return _SUBFLOW_MOCK_REGISTRY[workflow_id]
-    
+        return _SUBFLOW_MOCK_REGISTRY[workflow_id], ""
+
     # Try to load from disk
     try:
         wf = _find_workflow(workflow_id)
         if wf:
-            # If deployed, use the deployed version snapshot
+            if owner_id and not _is_visible_to(wf, owner_id):
+                logger.warning(
+                    "[subflow] workflow %s belongs to another user, denied", workflow_id
+                )
+                return None, "permission"
+            # Only a deployed snapshot may be called; a draft/undeployed
+            # workflow is refused rather than silently executed.
             deployed_version_id = wf.get("deployed_version_id")
-            if deployed_version_id:
-                v = _load_version_from_disk(workflow_id,deployed_version_id)
+            if not deployed_version_id:
+                logger.warning(
+                    "[subflow] workflow %s has no deployed version, refused", workflow_id
+                )
+                return None, "not_deployed"
+            v = _load_version_from_disk(workflow_id,deployed_version_id)
+            if v is not None:
                 if v.get("id") == deployed_version_id:
                     return {
                         "id": workflow_id,
@@ -642,15 +673,13 @@ def _load_subflow_workflow(workflow_id: str) -> Optional[Dict[str, Any]]:
                         "nodes": v.get("nodes", []),
                         "edges": v.get("edges", []),
                         "system_prompt": v.get("system_prompt", ""),
-                    }
-
-            return wf
+                        "config": v.get("config", {}),
+                    }, ""
     except Exception as exc:
         logger.debug(f"Failed to load workflow from disk: {exc}")
-        pass
-    
+
     logger.warning(f"Workflow {workflow_id} not found in mock registry or disk")
-    return None
+    return None, "not_found"
 
 
 # ── Context isolation helpers ────────────────────────────────────────
@@ -726,6 +755,69 @@ def _apply_output_mapping(
             parent_state.context[parent_var] = value
             parent_state.node_outputs[parent_var] = value
 
+# ── Code node sandbox ────────────────────────────────────────────────
+#
+# User code runs in a *subprocess* (`sys.executable -I`), not in-process:
+# a `while True` body must not wedge the event loop, and the timeout can
+# hard-kill the interpreter.  The wrapper additionally restricts builtins;
+# note that a determined author can still escape a builtin whitelist via
+# attribute chains (`().__class__...`), so this is containment for accidents
+# and resource abuse, not a security boundary against hostile authors.
+
+_CODE_SANDBOX_WRAPPER = r'''
+import builtins as _builtins
+import json
+import sys
+
+_SAFE_BUILTIN_NAMES = (
+    "abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter",
+    "float", "frozenset", "int", "isinstance", "issubclass", "len", "list",
+    "map", "max", "min", "range", "repr", "reversed", "round", "set",
+    "sorted", "str", "sum", "tuple", "zip",
+)
+
+payload = json.loads(sys.stdin.read())
+sandbox_globals = {
+    "__builtins__": {n: getattr(_builtins, n) for n in _SAFE_BUILTIN_NAMES},
+    "json": json,
+}
+sandbox_globals.update(payload["vars"])
+exec(payload["code"], sandbox_globals)
+result = sandbox_globals.get("result", sandbox_globals.get("output", ""))
+sys.stdout.write(json.dumps({"ok": True, "output": result}, ensure_ascii=False, default=str))
+'''
+
+
+class _CodeNodeError(Exception):
+    """User code failed inside the sandbox (stderr message carried)."""
+
+
+async def _run_code_sandbox(code: str, injected: Dict[str, Any], timeout_s: float) -> Any:
+    """Execute user code in an isolated subprocess and return its captured output."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-c", _CODE_SANDBOX_WRAPPER,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdin_payload = json.dumps(
+        {"code": code, "vars": injected}, ensure_ascii=False, default=str
+    ).encode("utf-8")
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(stdin_payload), timeout=timeout_s
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode != 0:
+        message = stderr.decode("utf-8", "replace").strip() or "代码执行失败"
+        raise _CodeNodeError(message[-500:])
+    data = json.loads(stdout.decode("utf-8", "replace"))
+    return data.get("output", "")
+
+
 _CODE_META = NodeTypeDef(
     type_id="code",
     label="代码",
@@ -742,6 +834,7 @@ _CODE_META = NodeTypeDef(
             {"value": "javascript", "label": "JavaScript"},
         ]),
         PropertyField(name="code", type="textarea", label="代码", required=True, description="要执行的代码片段"),
+        PropertyField(name="timeoutMs", type="number", label="超时（毫秒）", default=30000, description="执行超时上限，1000~120000"),
         PropertyField(name="outputSchema", type="textarea", label="输出声明", description="JSON Schema 格式声明输出结构"),
     ],
     supports_error_policy=True,
@@ -777,7 +870,7 @@ async def _h_start(ctx: NodeRunContext):
     node_id = ctx.node_id
     node_label = node.get("label", node_id)
     state = ctx.state
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
     inputs = _get_node_inputs("start", node, state.context, state.node_outputs)
     # The contract advertises start.messages, so the node-scoped reference must
     # resolve. Publish the history in the node output but keep it out of the
@@ -806,7 +899,7 @@ async def _h_router(ctx: NodeRunContext):
     node_id = ctx.node_id
     node_label = node.get("label", node_id)
     state = ctx.state
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
     usage: dict = {}
     router_result = await _evaluate_router_detailed_async(
         node, state.context,
@@ -832,7 +925,7 @@ async def _h_router(ctx: NodeRunContext):
         }
     )
 
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
     trace_message = f"路由判定 ({route_type}): {'命中分支' if matched else '未命中任何分支'} -> {branch_name}"
     if route_reason:
         trace_message += f" | {route_reason}"
@@ -887,7 +980,7 @@ async def _h_agent(ctx: NodeRunContext):
     node_id = ctx.node_id
     node_label = node.get("label", node_id)
     state = ctx.state
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
     inputs = _get_node_inputs(
         "agent", node, state.context, state.node_outputs, ctx.live_predecessors
     )
@@ -945,7 +1038,7 @@ async def _h_agent(ctx: NodeRunContext):
         if not task.done():
             task.cancel()
 
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
     if error is not None:
         # A cancelled task stringifies to "", which reads as a passing test.
         failure = str(error) or f"{type(error).__name__}: Agent 调用任务被取消或异常终止"
@@ -1035,7 +1128,7 @@ async def _h_tool(ctx: NodeRunContext):
     node_label = node.get("label", node_id)
     state = ctx.state
     config = node.get("config") or {}
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
 
     approval = str(state.context.pop(f"node_{node_id}_approval", "") or "")
     source = _resolve_tool_source(config)
@@ -1047,7 +1140,7 @@ async def _h_tool(ctx: NodeRunContext):
             "type": "tool",
             "status": status,
             "timestamp": t0.isoformat(),
-            "durationMs": int((datetime.utcnow() - t0).total_seconds() * 1000),
+            "durationMs": int((datetime.now(timezone.utc) - t0).total_seconds() * 1000),
             "inputs": _get_node_inputs(
                 "tool", node, state.context, state.node_outputs, ctx.live_predecessors
             ),
@@ -1147,7 +1240,7 @@ async def _h_tool(ctx: NodeRunContext):
     state.node_outputs[node_id] = published
     state.context[f"node_{node_id}_output"] = published
     state.node_outputs_history.setdefault(node_id, []).append(published)
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
     yield RunEvent(
         EventType.NODE_DONE,
         node_id,
@@ -1165,10 +1258,10 @@ async def _h_end(ctx: NodeRunContext):
     node_id = ctx.node_id
     node_label = node.get("label", node_id)
     state = ctx.state
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
     node_map = {n["id"]: n for n in ctx.workflow.get("nodes", []) if "id" in n}
     result_text = assemble_final_result(state.node_outputs, node_map)
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
     trace = {
         "nodeId": node_id,
         "nodeLabel": node_label,
@@ -1208,32 +1301,26 @@ async def _h_ask(ctx: NodeRunContext):
 @register_node("subflow", metadata=_SUBFLOW_META)
 async def _h_subflow(ctx: NodeRunContext):
     """Execute a subflow node by calling another published workflow.
-    
+
     This handler implements the core subflow functionality:
-    1. Recursion detection - prevents infinite loops
+    1. Recursion / depth detection - prevents infinite loops
     2. Context isolation - child workflow has its own isolated context
     3. Input mapping - maps parent variables to child inputs
     4. Output mapping - maps child results back to parent context
-    5. Workflow loading - loads deployed version if available
+    5. Workflow loading - deployed snapshot of an owned workflow only
     """
-    print(f"_h_subflow CALLED: node_id={ctx.node_id}")
     node = ctx.node
     node_id = ctx.node_id
     node_label = node.get("label", node_id)
     state = ctx.state
     config = node.get("config") or {}
-    t0 = datetime.utcnow()
-    
-    print(f"_h_subflow: config={config}")
-    
+    t0 = datetime.now(timezone.utc)
+
     # Extract configuration
     target_wf_id = config.get("workflowId", "")
     inputs_mapping = config.get("inputs", []) or []
     output_mapping = config.get("outputMapping", {}) or {}
-    
-    print(f"DEBUG _h_subflow: node_id={node_id}, target_wf_id={target_wf_id}")
-    print(f"DEBUG _h_subflow: config keys={list(config.keys())}")
-    
+
     # Validate workflow ID
     if not target_wf_id:
         yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
@@ -1248,9 +1335,14 @@ async def _h_subflow(ctx: NodeRunContext):
         }})
         return
     
-    # Check for recursion
-    if _detect_recursion(target_wf_id):
-        call_chain = " -> ".join(_get_call_stack() + [target_wf_id])
+    # Check for recursion and depth limit
+    would_recurse, depth = _detect_recursion(state.execution_id, target_wf_id)
+    if would_recurse or depth > _MAX_SUBFLOW_DEPTH:
+        call_chain = " -> ".join(_get_call_stack(state.execution_id) + [target_wf_id])
+        if would_recurse:
+            error = f"检测到递归调用: {call_chain}"
+        else:
+            error = f"超过最大子工作流嵌套深度 {_MAX_SUBFLOW_DEPTH}: {call_chain}"
         yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
             "nodeId": node_id,
             "nodeLabel": node_label,
@@ -1258,17 +1350,23 @@ async def _h_subflow(ctx: NodeRunContext):
             "status": "failed",
             "timestamp": t0.isoformat(),
             "durationMs": 0,
-            "error": f"检测到递归调用: {call_chain}",
-            "message": f"子工作流节点执行失败: 递归调用检测，调用链为 {call_chain}",
+            "error": error,
+            "message": f"子工作流节点执行失败: {error}",
         }})
         return
-    
-    # Load target workflow
-    print(f"DEBUG: Loading workflow {target_wf_id}")
-    print(f"DEBUG: Registry keys: {list(_SUBFLOW_MOCK_REGISTRY.keys())}")
-    target_wf = _load_subflow_workflow(target_wf_id)
-    print(f"DEBUG: Loaded workflow: {target_wf is not None}")
+
+    # Load target workflow (deployed snapshot of a visible workflow only).
+    # The run's principal comes from the authenticated context stamped at
+    # start, not from any node config.
+    owner_id = str(state.context.get("SYS_USER_ID", "") or "")
+    target_wf, load_failure = _load_subflow_workflow(target_wf_id, owner_id)
     if target_wf is None:
+        failure_messages = {
+            "not_found": f"找不到目标工作流 {target_wf_id}",
+            "not_deployed": f"目标工作流 {target_wf_id} 尚未发布部署，子工作流只能调用已部署的版本",
+            "permission": f"目标工作流 {target_wf_id} 由其他用户创建，无法调用",
+        }
+        detail = failure_messages.get(load_failure, f"找不到目标工作流 {target_wf_id}")
         yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
             "nodeId": node_id,
             "nodeLabel": node_label,
@@ -1276,29 +1374,44 @@ async def _h_subflow(ctx: NodeRunContext):
             "status": "failed",
             "timestamp": t0.isoformat(),
             "durationMs": 0,
-            "error": f"工作流不存在: {target_wf_id}",
-            "message": f"子工作流节点执行失败: 找不到目标工作流 {target_wf_id}",
+            "error": detail,
+            "message": f"子工作流节点执行失败: {detail}",
         }})
         return
-    
+
     # Build isolated child context with input mapping
     child_context = _build_child_context(state, inputs_mapping)
-    
-    # Push current workflow onto call stack
-    _push_call(state.workflow_id)
-    _push_call(target_wf_id)
+
+    # Push current workflow onto this run's call chain
+    _push_call(state.execution_id, state.workflow_id)
+    _push_call(state.execution_id, target_wf_id)
     
     try:
-        # Execute child workflow
+        # Execute child workflow. The child shares this run's execution_id so
+        # the per-run subflow call chain (keyed by execution_id) accumulates
+        # across nesting levels — that is what makes recursion detection and
+        # the depth limit work at all.
         result = await run_workflow_sync(
             workflow_id=target_wf_id,
             workflow=target_wf,
             context=child_context,
             services=ctx.services,
+            execution_id=state.execution_id,
+            cancel_check=ctx.cancel_check,
         )
         
-        duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
-        
+        duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+
+        # Extract child workflow result
+        child_data = result.get("data", {})
+        child_status = child_data.get("status", "")
+
+        # 子运行被取消：不发终端事件（NODE_ERROR 会把运行标成 failed），
+        # 交给父层批次边界的取消检查走标准取消路径。
+        # 注意必须先于 success 检查：取消的子运行 success=False。
+        if child_status == "cancelled":
+            return
+
         # Check if child execution succeeded
         if not result.get("success"):
             error_detail = result.get("detail", "子工作流执行失败")
@@ -1313,10 +1426,24 @@ async def _h_subflow(ctx: NodeRunContext):
                 "message": f"子工作流节点执行失败: {error_detail[:200]}",
             }})
             return
-        
-        # Extract child workflow result
-        child_data = result.get("data", {})
-        child_status = child_data.get("status", "")
+
+        # A paused child (ask node inside a subflow) can't return outputs, and
+        # its pause record was persisted under this run's execution_id — consume
+        # it here so it can never shadow a later pause of the parent run.
+        if child_status == "paused":
+            take_paused_run(state.execution_id)
+            detail = "子工作流在人工确认节点暂停：子工作流内不支持人工确认节点"
+            yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
+                "nodeId": node_id,
+                "nodeLabel": node_label,
+                "type": "subflow",
+                "status": "failed",
+                "timestamp": t0.isoformat(),
+                "durationMs": duration_ms,
+                "error": detail,
+                "message": f"子工作流节点执行失败: {detail}",
+            }})
+            return
         
         # Try to extract the last non-start/end node's output from node_outputs
         child_node_outputs = child_data.get("node_outputs", {})
@@ -1368,8 +1495,8 @@ async def _h_subflow(ctx: NodeRunContext):
         
     finally:
         # Always pop from call stack, even on error
-        _pop_call()  # Pop target_wf_id
-        _pop_call()  # Pop parent workflow_id
+        _pop_call(state.execution_id)  # Pop target_wf_id
+        _pop_call(state.execution_id)  # Pop parent workflow_id
 
 
 @register_node("code", metadata=_CODE_META)
@@ -1384,7 +1511,7 @@ async def _h_code(ctx: NodeRunContext):
     node_label = node.get("label", node_id)
     state = ctx.state
     config = node.get("config") or {}
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
 
     language = config.get("language", "python").lower()
     code = config.get("code", "")
@@ -1402,40 +1529,31 @@ async def _h_code(ctx: NodeRunContext):
         }})
         return
 
-    # Build execution context with upstream outputs
-    exec_globals = {
-        "__builtins__": __builtins__,
-        "json": json,
-        "datetime": datetime,
-    }
-    # Inject upstream node outputs as variables
-    for nid, output in state.node_outputs.items():
-        var_name = f"node_{nid}_output"
-        exec_globals[var_name] = output
-    # Also inject context variables
+    # Inject upstream node outputs and context variables for the sandbox
+    injected: Dict[str, Any] = {}
+    for prior_node_id, prior_output in state.node_outputs.items():
+        injected[f"node_{prior_node_id}_output"] = prior_output
     for key, value in state.context.items():
         if key.startswith("node_") or key in SYSTEM_VARIABLE_KEYS:
-            exec_globals[key] = value
+            injected[key] = value
 
     output = None
     error = None
-    try:
-        if language == "python":
-            # Execute Python code
-            exec(code, exec_globals)
-            # Capture output: look for 'result' variable or last expression
-            output = exec_globals.get("result", exec_globals.get("output", ""))
-        elif language == "javascript":
-            # JavaScript execution is not supported yet — fail loudly
-            raise NotImplementedError(
-                "JavaScript 代码执行暂不支持，请使用 Python"
-            )
-        else:
-            raise ValueError(f"不支持的编程语言: {language}")
-    except Exception as exc:  # noqa: BLE001
-        error = str(exc) or f"{type(exc).__name__}: 代码执行异常"
+    if language == "python":
+        timeout_ms = max(1000, min(int(config.get("timeoutMs", 30000)), 120000))
+        try:
+            output = await _run_code_sandbox(code, injected, timeout_ms / 1000)
+        except asyncio.TimeoutError:
+            error = f"代码执行超时（上限 {timeout_ms}ms），进程已终止"
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc) or f"{type(exc).__name__}: 代码执行异常"
+    elif language == "javascript":
+        # JavaScript execution is not supported yet — fail loudly
+        error = "JavaScript 代码执行暂不支持，请使用 Python"
+    else:
+        error = f"不支持的编程语言: {language}"
 
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
 
     if error:
         yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
@@ -1529,7 +1647,7 @@ async def _h_llm(ctx: NodeRunContext):
     node_label = node.get("label", node_id)
     state = ctx.state
     config = node.get("config") or {}
-    t0 = datetime.utcnow()
+    t0 = datetime.now(timezone.utc)
 
     model = config.get("model", "")
     if not model:
@@ -1580,14 +1698,14 @@ async def _h_llm(ctx: NodeRunContext):
             "type": "llm",
             "status": "failed",
             "timestamp": t0.isoformat(),
-            "durationMs": int((datetime.utcnow() - t0).total_seconds() * 1000),
+            "durationMs": int((datetime.now(timezone.utc) - t0).total_seconds() * 1000),
             "inputs": _get_node_inputs("llm", node, state.context, state.node_outputs),
             "error": error[:500],
             "message": f"大模型节点执行失败: {error[:200]}",
         }})
         return
 
-    duration_ms = int((datetime.utcnow() - t0).total_seconds() * 1000)
+    duration_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
 
     # Validate against output schema if declared
     schema_fields, schema_errors = parse_output_schema(config.get("outputSchema"))
@@ -1642,6 +1760,16 @@ async def _h_llm(ctx: NodeRunContext):
 # ── Loop container helpers ────────────────────────────────────────────
 
 _LOOP_TEMPLATE_RE = re.compile(r"\{\{\s*([^\{\}]+?)\s*\}\}")
+
+# Workflow-lifecycle events emitted by a child runner must not be forwarded to
+# the parent runner: WF_DONE/WF_PAUSE would make the parent treat the child's
+# virtual end node as its own workflow-level terminator.
+_WORKFLOW_LEVEL_EVENTS = frozenset({
+    EventType.WF_START,
+    EventType.WF_DONE,
+    EventType.WF_ERROR,
+    EventType.WF_PAUSE,
+})
 
 
 def _extract_loop_body(workflow: Dict[str, Any], loop_node_id: str) -> Tuple[List[dict], List[dict]]:
@@ -1792,7 +1920,7 @@ async def _h_for_each(ctx: NodeRunContext):
             "nodeLabel": node.get("label", node_id),
             "type": "for_each",
             "status": "completed",
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "durationMs": 0,
             "output": state.node_outputs[node_id],
             "message": "For Each 节点执行完成（无循环体）",
@@ -1814,10 +1942,39 @@ async def _h_for_each(ctx: NodeRunContext):
             context=dict(state.context),
         )
 
-        sub_runner = WorkflowRunner(sub_workflow, sub_state, services=ctx.services)
+        sub_runner = WorkflowRunner(
+            sub_workflow, sub_state, services=ctx.services,
+            cancel_check=ctx.cancel_check,
+        )
 
         async for event in sub_runner.run():
+            if event.type in _WORKFLOW_LEVEL_EVENTS:
+                continue
             yield event
+
+        if sub_state.status == "cancelled":
+            # 取消请求已下发到循环体：立即停止迭代且不发 NODE_ERROR（那会把
+            # 整次运行标成 failed）。父层遍历在下一批次边界经 cancel_check
+            # 走标准取消路径（_abort 把状态归为 cancelled）。
+            return
+
+        if sub_state.status in ("failed", "paused"):
+            detail = (
+                "循环体内节点执行失败"
+                if sub_state.status == "failed"
+                else "循环体内不支持人工介入（ask）节点"
+            )
+            yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
+                "nodeId": node_id,
+                "nodeLabel": node.get("label", node_id),
+                "type": "for_each",
+                "status": "failed",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "durationMs": 0,
+                "error": detail,
+                "message": f"For Each 迭代 {i}: {detail}",
+            }})
+            return
 
         # Merge context updates from sub runner back to parent state
         state.context.update(sub_state.context)
@@ -1848,7 +2005,7 @@ async def _h_for_each(ctx: NodeRunContext):
         "nodeLabel": node.get("label", node_id),
         "type": "for_each",
         "status": "completed",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "durationMs": 0,
         "output": state.node_outputs[node_id],
         "message": f"For Each 节点执行完成（共 {total_iterations} 次迭代）",
@@ -1879,7 +2036,7 @@ async def _h_while(ctx: NodeRunContext):
             "nodeLabel": node.get("label", node_id),
             "type": "while",
             "status": "completed",
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "durationMs": 0,
             "output": state.node_outputs[node_id],
             "message": "While 节点执行完成（无循环体）",
@@ -1904,10 +2061,37 @@ async def _h_while(ctx: NodeRunContext):
             context=dict(state.context),
         )
 
-        sub_runner = WorkflowRunner(sub_workflow, sub_state, services=ctx.services)
+        sub_runner = WorkflowRunner(
+            sub_workflow, sub_state, services=ctx.services,
+            cancel_check=ctx.cancel_check,
+        )
 
         async for event in sub_runner.run():
+            if event.type in _WORKFLOW_LEVEL_EVENTS:
+                continue
             yield event
+
+        if sub_state.status == "cancelled":
+            # 同 for_each：停止迭代，交给父层批次边界的取消检查。
+            return
+
+        if sub_state.status in ("failed", "paused"):
+            detail = (
+                "循环体内节点执行失败"
+                if sub_state.status == "failed"
+                else "循环体内不支持人工介入（ask）节点"
+            )
+            yield RunEvent(EventType.NODE_ERROR, node_id, {"trace": {
+                "nodeId": node_id,
+                "nodeLabel": node.get("label", node_id),
+                "type": "while",
+                "status": "failed",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "durationMs": 0,
+                "error": detail,
+                "message": f"While 迭代 {i}: {detail}",
+            }})
+            return
 
         # Merge context updates from sub runner back to parent state
         state.context.update(sub_state.context)
@@ -1933,7 +2117,7 @@ async def _h_while(ctx: NodeRunContext):
         "nodeLabel": node.get("label", node_id),
         "type": "while",
         "status": "completed",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "durationMs": 0,
         "output": state.node_outputs[node_id],
         "message": f"While 节点执行完成（共 {total_iterations} 次迭代）",

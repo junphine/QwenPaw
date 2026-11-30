@@ -8,7 +8,7 @@ both raise ``AgentCallException`` on irrecoverable failure.
 import asyncio
 import json
 import os
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from qwenpaw.agents.tools.agent_management import resolve_agent_api_base_url
 
@@ -167,7 +167,15 @@ def _turn_usage_tokens(parsed: Any) -> dict:
     }
 
 
-async def _call_agent_chat(agent_id: str, messages: list, timeout: float = 60.0, on_token=None, usage_out=None) -> str:
+async def _call_agent_chat(
+    agent_id: str,
+    messages: list,
+    timeout: float = 60.0,
+    on_token=None,
+    usage_out=None,
+    temperature: float = None,
+    max_tokens: int = None,
+) -> str:
     """Call the local platform chat API and collect the full response.
 
     Supports both JSON and SSE streaming responses.
@@ -231,16 +239,27 @@ async def _call_agent_chat(agent_id: str, messages: list, timeout: float = 60.0,
             for msg in messages
         ],
     }
+    # Sampling params ride in metadata: the console gateway accepts a plain
+    # dict request and currently ignores them, but this transports the caller's
+    # intent without breaking the fixed schema.
+    sampling_meta: Dict[str, Any] = {}
+    if temperature is not None:
+        sampling_meta["temperature"] = temperature
+    if max_tokens is not None:
+        sampling_meta["max_tokens"] = max_tokens
+    if sampling_meta:
+        payload["metadata"] = sampling_meta
 
     headers = {"X-Agent-Id": effective_agent_id}
     base_url = resolve_agent_api_base_url()
 
-    # Debug: log request
+    # Debug log: message count and keys only — never the payload, which may
+    # carry credential material resolved from secret refs.
     logger.debug(
-        "[_call_agent_chat] agent_id=%s, messages_count=%d, payload=%s",
+        "[_call_agent_chat] agent_id=%s, messages_count=%d, payload_keys=%s",
         effective_agent_id,
         len(messages),
-        json.dumps(payload, ensure_ascii=False, default=str),
+        sorted(payload.keys()),
     )
 
     try:

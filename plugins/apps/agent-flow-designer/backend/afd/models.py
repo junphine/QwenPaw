@@ -18,6 +18,9 @@ class FlowNode(BaseModel):
     label: str
     description: str = ""
     config: dict[str, Any] = Field(default_factory=dict)
+    #: Set when this node lives inside a loop container (for_each/while).
+    #: Loop-body extraction at run time matches on this field.
+    parentId: Optional[str] = None
 
 
 class FlowEdge(BaseModel):
@@ -47,6 +50,9 @@ class WorkflowDefinition(BaseModel):
     created_by: str = ""
     deployed_version_id: Optional[str] = None
     deployed_at: Optional[str] = None
+    #: Workflow-level execution settings (e.g. concurrencyLimit). Free-form so
+    #: new settings can ship without a model migration.
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
 #: Record keys only publish / deploy / rollback may change. They are restored
@@ -73,6 +79,8 @@ class WorkflowVersion(BaseModel):
     system_prompt: str = ""
     created_at: str = ""
     published_at: str = ""
+    #: Snapshot of the workflow-level execution settings at version time.
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatAttachment(BaseModel):

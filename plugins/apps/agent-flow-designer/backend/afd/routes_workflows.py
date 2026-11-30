@@ -9,7 +9,7 @@ BASE main.py order, so FastAPI registration order is unchanged.
 import uuid
 import os
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -41,8 +41,8 @@ async def create_workflow(
     definition.id = definition.id or str(uuid.uuid4())
     # Ensure workflow has a valid name
     if not definition.name or not str(definition.name).strip():
-        definition.name = f"未命名工作流 {datetime.utcnow().strftime('%m-%d %H:%M')}"
-    now = datetime.utcnow().isoformat()
+        definition.name = f"未命名工作流 {datetime.now(timezone.utc).strftime('%m-%d %H:%M')}"
+    now = datetime.now(timezone.utc).isoformat()
     definition.created_at = now
     definition.updated_at = now
     definition.created_by = ctx.user_id
@@ -280,7 +280,7 @@ async def publish_workflow(
         if workflow_versions:
             next_version = max(v.get("version", 0) for v in workflow_versions) + 1
         
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         version_record = {
             "id": str(uuid.uuid4()),
             "workflow_id": workflow_id,

@@ -82,6 +82,12 @@ class NodeRunContext:
     The Runner injects services when it builds each node context instead, and a
     resumed run re-resolves them from the current host process.
     """
+    cancel_check: Optional[Callable[[], bool]] = None
+    """Cancellation probe of the enclosing run.
+
+    Node handlers that spawn nested runners (loop bodies, subflows) must pass
+    this through, or a cancelled run keeps executing inside the child.
+    """
 
     @property
     def node_id(self) -> str:

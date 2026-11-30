@@ -500,6 +500,7 @@ class WorkflowRunner:
             workflow=self.workflow,
             live_predecessors=list(sched.live_preds.get(node_id, [])),
             services=self.services,
+            cancel_check=self.cancel_check,
         )
         self.state.node_status[node_id] = "running"
 
@@ -708,25 +709,27 @@ class WorkflowRunner:
                     async with sem:
                         return await self._execute_node(node_id, sched)
 
-                results = await asyncio.gather(*[run_with_sem(node_id) for node_id in active_batch])
-
-                # Mark all nodes in this batch as executed now that they have
-                # finished (or failed/paused).
+                # Mark the whole batch as executed *before* starting: the End
+                # and ask handlers inspect ``sched.executed`` mid-gather (skip
+                # marking, pause snapshot) and must not see in-flight siblings
+                # as "never ran".
                 for node_id in active_batch:
                     sched.executed.add(node_id)
+
+                results = await asyncio.gather(*[run_with_sem(node_id) for node_id in active_batch])
 
                 # Yield events in deterministic node order.
                 for node_id, result in zip(active_batch, results):
                     for event in result["events"]:
                         yield event
 
-                # Check early termination (WF_DONE / WF_PAUSE).
-                for result in results:
-                    if result["wf_done"] or result["wf_pause"]:
-                        return
-
-                # Serial post-processing: deliver tokens for each node.
+                # Deliver tokens for the nodes that finished normally — also
+                # when one node paused or ended the run: an ask pausing
+                # mid-batch must not orphan the successors of siblings that
+                # already completed.
                 for node_id, result in zip(active_batch, results):
+                    if result["wf_done"] or result["wf_pause"]:
+                        continue
                     node = self.node_map.get(node_id)
                     if not node:
                         continue
@@ -738,6 +741,20 @@ class WorkflowRunner:
 
                     for edge, live in zip(self.adjacency.get(node_id, []), decisions):
                         sched.deliver(node_id, edge["target"], live=live)
+
+                paused_result = next((r for r in results if r["wf_pause"]), None)
+                if paused_result is not None:
+                    # The ask node persisted its pause snapshot mid-gather,
+                    # before the sibling deliveries above ran; refresh it so a
+                    # resume sees every token the batch actually delivered.
+                    if self.state.pending_pause:
+                        self.state.pending_pause["scheduler"] = sched.snapshot()
+                        self.state.pending_pause["queue"] = list(sched.ready)
+                        self.state.pending_pause["visited"] = sorted(sched.executed)
+                        _save_paused_run(self.state.execution_id, self.workflow, self.state)
+                    return
+                if any(r["wf_done"] for r in results):
+                    return
 
         # Falling out of the loop means the queue drained: no end node was
         # reached, nothing failed, nothing paused. The run is over and its
@@ -969,6 +986,7 @@ async def run_workflow_sync(
     meta: Optional[RunMeta] = None,
     execution_id: Optional[str] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    concurrency_limit: int = 1,
 ) -> Dict[str, Any]:
     """Execute a workflow and return the legacy JSON contract.
 
@@ -991,7 +1009,8 @@ async def run_workflow_sync(
     )
     recorder = RunRecorder(state, workflow_id, meta) if meta is not None else None
     runner = WorkflowRunner(
-        workflow, state, cancel_check=cancel_check, services=services, recorder=recorder
+        workflow, state, cancel_check=cancel_check, services=services,
+        recorder=recorder, concurrency_limit=concurrency_limit,
     )
 
     if not runner.start_nodes():

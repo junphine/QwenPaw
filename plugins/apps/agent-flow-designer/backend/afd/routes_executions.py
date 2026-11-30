@@ -171,11 +171,28 @@ async def _resolve_execution_workflow(
 
 
 
+def _resolve_concurrency_limit(workflow: dict, explicit: Optional[int]) -> int:
+    """Explicit request param wins; else workflow.config.concurrencyLimit; else 1.
+
+    Clamped to [1, 16] so a bogus value can neither serialise a parallel graph
+    nor fork the event loop.
+    """
+    value = explicit
+    if value is None:
+        value = (workflow.get("config") or {}).get("concurrencyLimit")
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(limit, 16))
+
+
 async def execute_workflow(
     workflow_id: str,
     req: ExecuteRequest,
     preview: bool = False,
     ctx: PawAppContext = Depends(get_scoped_ctx),
+    concurrency_limit: Optional[int] = None,
 ) -> dict:
     """Execute a workflow with full node data flow support.
 
@@ -196,6 +213,7 @@ async def execute_workflow(
         workflow,
         ctx,
         trigger_kind="designer" if preview else "deployed_api",
+        concurrency_limit=_resolve_concurrency_limit(workflow, concurrency_limit),
     )
 
 
@@ -245,13 +263,15 @@ async def run_workflow(
             "system_prompt": deployed_version.get("system_prompt", ""),
             "created_at": deployed_version.get("created_at", ""),
             "updated_at": deployed_version.get("published_at", ""),
+            "config": deployed_version.get("config", {}),
             "deployed_version_id": deployed_version_id,
             "deployed_version_number": deployed_version.get("version"),
             "deployed_at": workflow.get("deployed_at"),
         }
     
     return await _execute_workflow_core(
-        workflow_id, req, workflow, ctx, trigger_kind="api"
+        workflow_id, req, workflow, ctx, trigger_kind="api",
+        concurrency_limit=_resolve_concurrency_limit(workflow, None),
     )
 
 
@@ -263,6 +283,7 @@ async def _execute_workflow_core(
     ctx: Optional[PawAppContext] = None,
     *,
     trigger_kind: str = "deployed_api",
+    concurrency_limit: int = 1,
 ) -> dict:
     """Execute a workflow via the graph engine (legacy-compatible contract)."""
     context = _build_execution_context(req, ctx)
@@ -289,6 +310,7 @@ async def _execute_workflow_core(
                 workflow_id, workflow, context, services=services, meta=meta,
                 execution_id=execution_id,  # Pass pre-created ID
                 cancel_check=stop.is_set,   # Pass cancel check callback
+                concurrency_limit=concurrency_limit,
             )
             return result
         finally:
@@ -424,6 +446,7 @@ async def _stream_workflow(
     services: Optional[dict] = None,
     *,
     trigger_kind: str = "designer",
+    concurrency_limit: int = 1,
 ):
     """Yield SSE frames describing a fresh graph execution as it happens."""
     execution_id = str(uuid.uuid4())
@@ -441,6 +464,7 @@ async def _stream_workflow(
         recorder=RunRecorder(
             state, workflow_id, _run_meta(workflow, context, user_id, trigger_kind)
         ),
+        concurrency_limit=concurrency_limit,
     )
     try:
         async for frame in _stream_events(execution_id, workflow_id, state, runner):
@@ -499,6 +523,7 @@ async def execute_workflow_stream(
     req: ExecuteRequest,
     preview: bool = False,
     ctx: PawAppContext = Depends(get_scoped_ctx),
+    concurrency_limit: Optional[int] = None,
 ):
     """Stream workflow execution progress as Server-Sent Events.
 
@@ -519,6 +544,7 @@ async def execute_workflow_stream(
             ctx.user_id,
             services=services,
             trigger_kind="designer" if preview else "deployed_api",
+            concurrency_limit=_resolve_concurrency_limit(workflow, concurrency_limit),
         ),
         media_type="text/event-stream",
         headers={

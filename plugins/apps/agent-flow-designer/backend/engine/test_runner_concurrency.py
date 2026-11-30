@@ -113,7 +113,22 @@ async def _mock_error_handler(ctx: NodeRunContext):
     )
 
 
+async def _mock_ask_handler(ctx: NodeRunContext):
+    """A handler that pauses the run awaiting human input (like the ask node)."""
+    yield RunEvent(EventType.WF_PAUSE, ctx.node_id, {"question": "需要人工确认"})
+
+
 # ── Tests ───────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _restore_registry():
+    """Snapshot the node registry around each test so mock handlers never leak."""
+    from engine import registry as reg
+    saved = dict(reg._REGISTRY)
+    yield
+    reg._REGISTRY.clear()
+    reg._REGISTRY.update(saved)
 
 
 class TestSerialExecution:
@@ -362,3 +377,88 @@ class TestCycleDetection:
             pass
 
         assert state.status == "completed"
+
+
+class TestConcurrentTerminalBatch:
+    """End / ask firing inside a concurrent batch must not corrupt siblings.
+
+    The batch is marked executed before gather, so a mid-gather terminal event
+    (End's skip-marking, ask's pause snapshot) sees in-flight siblings as
+    running, not as "never ran"; and a pause re-persists its snapshot after the
+    completed siblings' tokens were delivered to the barrier.
+    """
+
+    @pytest.mark.asyncio
+    async def test_end_same_batch_does_not_skip_in_flight_sibling(self):
+        _register_mock_handlers()
+        _clear_log()
+        wf = _build_workflow(
+            nodes=[
+                _make_node("start", "start"),
+                _make_node("a", "mock_slow", {"delay": 0.05}),
+                _make_node("end", "end"),
+            ],
+            edges=[
+                _make_edge("start", "a"),
+                _make_edge("start", "end"),
+            ],
+        )
+        state = ExecutionState(execution_id="test-end-batch", workflow_id="wf-1")
+        runner = WorkflowRunner(wf, state, concurrency_limit=2)
+
+        async for _ in runner.run():
+            pass
+
+        assert state.status == "completed"
+        # a ran concurrently with end; it must keep its real terminal state
+        assert state.node_status.get("a") == "completed"
+        assert state.node_outputs.get("a") is not None
+        fake_skips = [
+            t for t in state.trace_items
+            if t.get("nodeId") == "a" and t.get("status") == "skipped"
+        ]
+        assert not fake_skips, f"sibling was falsely skip-marked: {fake_skips}"
+
+    @pytest.mark.asyncio
+    async def test_ask_same_batch_delivers_sibling_tokens_before_pause(self, tmp_path):
+        from engine import paused_db
+        from engine.runner import prepare_resume
+
+        paused_db.init_db(tmp_path / "paused.db")
+        _register_mock_handlers()
+        from engine import registry as reg
+        reg._REGISTRY["mock_ask"] = (_mock_ask_handler, None)
+
+        wf = _build_workflow(
+            nodes=[
+                _make_node("start", "start"),
+                _make_node("ask1", "mock_ask"),
+                _make_node("probe", "mock_slow", {"delay": 0.05}),
+                _make_node("after", "mock_instant"),
+            ],
+            edges=[
+                _make_edge("start", "ask1"),
+                _make_edge("start", "probe"),
+                _make_edge("ask1", "after"),
+                _make_edge("probe", "after"),
+            ],
+        )
+        state = ExecutionState(execution_id="test-ask-batch", workflow_id="wf-1")
+        runner = WorkflowRunner(wf, state, concurrency_limit=2)
+
+        async for _ in runner.run():
+            pass
+        assert state.status == "paused"
+
+        prepared = prepare_resume("test-ask-batch", "好的")
+        assert prepared is not None
+        state2, runner2 = prepared
+        async for _ in runner2.run():
+            pass
+
+        assert state2.status == "completed"
+        # "after" needs tokens from BOTH ask1 and probe; the probe token was
+        # delivered after the pause snapshot was first taken, so the refreshed
+        # pause record must carry it — otherwise "after" stays orphaned.
+        assert state2.node_status.get("after") == "completed"
+        assert state2.node_outputs.get("after") is not None
