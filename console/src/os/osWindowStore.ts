@@ -224,7 +224,7 @@ export const useOsWindows = create<OsStore>()(
           ...rect,
           z,
           minimized: false,
-          maximized: false,
+          maximized: true,
         };
         set((s) => ({
           windows: { ...s.windows, [id]: win },

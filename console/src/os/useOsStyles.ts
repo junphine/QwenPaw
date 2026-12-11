@@ -154,11 +154,8 @@ const LIGHT_PROPS = { p: LIGHT };
 
 const useOsStylesBase = createStyles(({ css }, { p }: { p: OsPalette }) => ({
   desktop: css`
-    position: relative;
-    inset: auto;
-    width: 100%;
-    min-height: 100vh;
-    overflow: hidden;
+    position: fixed;
+    inset: 0;
     user-select: none;
     color: #f4f4f5;
     background: linear-gradient(135deg, #0b1120 0%, #14162e 50%, #1e1b4b 100%);
