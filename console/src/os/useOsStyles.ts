@@ -154,8 +154,10 @@ const LIGHT_PROPS = { p: LIGHT };
 
 const useOsStylesBase = createStyles(({ css }, { p }: { p: OsPalette }) => ({
   desktop: css`
-    position: fixed;
-    inset: 0;
+    position: relative;
+    inset: auto;
+    width: 100%;
+    min-height: 100vh;
     overflow: hidden;
     user-select: none;
     color: #f4f4f5;
