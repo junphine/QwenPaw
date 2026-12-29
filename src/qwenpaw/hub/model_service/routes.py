@@ -32,6 +32,7 @@ def governance_router(
     require_user,
     require_admin,
     audit,
+    oauth2_enabled=None,
 ):
     """Build routes without expanding the control application closure."""
     router = APIRouter(prefix="/api/hub", tags=["governance"])
@@ -195,6 +196,11 @@ def governance_router(
         body: PasswordChangeBody,
         user=Depends(require_admin),
     ):
+        if oauth2_enabled and oauth2_enabled():
+            raise HTTPException(
+                403,
+                "Local passwords are disabled; use single sign-on.",
+            )
         target = await run_in_threadpool(auth.get_user, user_id)
         if target is None:
             raise HTTPException(404, "User not found")

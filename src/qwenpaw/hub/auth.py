@@ -13,11 +13,13 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NoReturn
 
 from .user_profile import HubUserProfile
 from .credentials import TenantCredentialVault
+from .invitations import secret_digest
 from .database import (
     connect_hub_database,
     ensure_tenant,
@@ -27,10 +29,15 @@ from .database import (
 
 _PASSWORD_ITERATIONS = 600_000
 _TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+_OAUTH_CODE_TTL_SECONDS = 60
 
 
 class HubDatabaseBusyError(RuntimeError):
     """Raised when SQLite cannot acquire the Hub write lock in time."""
+
+
+class HubOAuthIdentityConflictError(ValueError):
+    """An external login maps to a local account already linked elsewhere."""
 
 
 @dataclass(frozen=True)
@@ -418,6 +425,263 @@ class HubAuthService:  # pylint: disable=too-many-public-methods
         if payload is None or "purpose" in payload:
             return None
         return self.token_user(payload)
+
+    def ensure_oauth_user(
+        self,
+        *,
+        provider_id: str,
+        subject: str,
+        username_candidates: list[str],
+        admin_subjects: set[str],
+    ) -> HubUser:
+        """Resolve or create a Hub account from one external OAuth2 identity.
+
+        Linking is by (provider_id, subject) first, then by username/email
+        candidates against existing local accounts. When a local account is
+        already bound to a different subject, the login is rejected so an
+        administrator can resolve the conflict explicitly.
+        """
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                user = self._ensure_oauth_user_locked(
+                    connection,
+                    provider_id,
+                    subject,
+                    username_candidates,
+                    admin_subjects,
+                )
+            except sqlite3.OperationalError as exc:
+                self._raise_database_busy(exc)
+        return user
+
+    def _ensure_oauth_user_locked(
+        self,
+        connection: sqlite3.Connection,
+        provider_id: str,
+        subject: str,
+        username_candidates: list[str],
+        admin_subjects: set[str],
+    ) -> HubUser:
+        now = utc_now()
+        row = connection.execute(
+            "SELECT user_id FROM hub_user_identities "
+            "WHERE provider_id = ? AND subject = ?",
+            (provider_id, subject),
+        ).fetchone()
+        if row is not None:
+            user = self._user_by_id(connection, str(row["user_id"]))
+            if user is None or user.disabled:
+                raise PermissionError("Linked account is unavailable.")
+        else:
+            user = None
+            for candidate in username_candidates:
+                existing = self._user_by_username(connection, candidate)
+                if existing is None:
+                    continue
+                if existing.disabled:
+                    raise PermissionError("Account is disabled.")
+                conflict = connection.execute(
+                    "SELECT subject FROM hub_user_identities "
+                    "WHERE provider_id = ? AND user_id = ?",
+                    (provider_id, existing.user_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise HubOAuthIdentityConflictError(
+                        f"Account {existing.username!r} is already linked "
+                        "to a different identity.",
+                    )
+                self._bind_identity(
+                    connection,
+                    provider_id,
+                    subject,
+                    existing.user_id,
+                    now,
+                )
+                user = existing
+                break
+            if user is None:
+                role = self._oauth_new_role(connection, subject, admin_subjects)
+                username = self._unique_oauth_username(
+                    connection,
+                    username_candidates,
+                )
+                salt = secrets.token_bytes(16)
+                password = secrets.token_urlsafe(48)
+                prepared = _PreparedUser(
+                    user_id=uuid.uuid4().hex,
+                    username=username,
+                    password_hash=self._hash_password(password, salt),
+                    password_salt=salt.hex(),
+                    created_at=now,
+                )
+                user = self._insert_user(connection, prepared, role)
+                self._bind_identity(
+                    connection,
+                    provider_id,
+                    subject,
+                    user.user_id,
+                    now,
+                )
+        if subject in admin_subjects and not user.is_admin:
+            user = self._set_role(connection, user.user_id, "admin")
+        elif not self._has_enabled_admin(connection) and not user.is_admin:
+            user = self._set_role(connection, user.user_id, "admin")
+        self._touch_login(connection, user.user_id, now)
+        refreshed = self._user_by_id(connection, user.user_id)
+        if refreshed is None or refreshed.disabled:
+            raise PermissionError("Account is disabled.")
+        return refreshed
+
+    def _oauth_new_role(
+        self,
+        connection: sqlite3.Connection,
+        subject: str,
+        admin_subjects: set[str],
+    ) -> str:
+        """Choose the role for a newly created OAuth2 account."""
+        if subject in admin_subjects or not self._has_enabled_admin(connection):
+            return "admin"
+        return "user"
+
+    def issue_oauth_login_code(self, user_id: str) -> str:
+        """Create a single-use, short-lived code to finalize an OAuth2 login."""
+        code = secrets.token_urlsafe(32)
+        now = utc_now()
+        expires = (
+            datetime.now(timezone.utc) + timedelta(seconds=_OAUTH_CODE_TTL_SECONDS)
+        ).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO hub_oauth_login_codes"
+                "(code_hash, user_id, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (secret_digest(code), user_id, now, expires),
+            )
+        return code
+
+    def redeem_oauth_login_code(self, code: str) -> HubUser:
+        """Consume one OAuth2 login code and return its Hub account."""
+        digest = secret_digest(code)
+        now = utc_now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM hub_oauth_login_codes WHERE code_hash = ?",
+                    (digest,),
+                ).fetchone()
+                if row is None:
+                    raise PermissionError("Invalid login code.")
+                if row["used_at"] is not None:
+                    raise PermissionError("Login code was already used.")
+                if str(row["expires_at"]) <= now:
+                    raise PermissionError("Login code expired.")
+                connection.execute(
+                    "UPDATE hub_oauth_login_codes SET used_at = ? "
+                    "WHERE code_hash = ?",
+                    (now, digest),
+                )
+                user_id = str(row["user_id"])
+            except sqlite3.OperationalError as exc:
+                self._raise_database_busy(exc)
+        user = self.get_user(user_id)
+        if user is None or user.disabled:
+            raise PermissionError("Account is unavailable.")
+        return user
+
+    @staticmethod
+    def _user_by_id(
+        connection: sqlite3.Connection,
+        user_id: str,
+    ) -> HubUser | None:
+        row = connection.execute(
+            "SELECT * FROM hub_users WHERE user_id = ? AND deleted_at IS NULL",
+            (user_id,),
+        ).fetchone()
+        return HubAuthService._user_from_row(row) if row is not None else None
+
+    @staticmethod
+    def _user_by_username(
+        connection: sqlite3.Connection,
+        username: str,
+    ) -> HubUser | None:
+        row = connection.execute(
+            "SELECT * FROM hub_users WHERE username = ? COLLATE NOCASE "
+            "AND deleted_at IS NULL",
+            (username.strip(),),
+        ).fetchone()
+        return HubAuthService._user_from_row(row) if row is not None else None
+
+    @staticmethod
+    def _bind_identity(
+        connection: sqlite3.Connection,
+        provider_id: str,
+        subject: str,
+        user_id: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO hub_user_identities"
+            "(provider_id, subject, user_id, created_at, last_login_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(provider_id, subject) DO UPDATE SET "
+            "last_login_at = excluded.last_login_at",
+            (provider_id, subject, user_id, now, now),
+        )
+
+    @staticmethod
+    def _has_enabled_admin(connection: sqlite3.Connection) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM hub_users WHERE role = 'admin' AND disabled = 0 "
+            "AND deleted_at IS NULL LIMIT 1",
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _set_role(
+        connection: sqlite3.Connection,
+        user_id: str,
+        role: str,
+    ) -> HubUser:
+        connection.execute(
+            "UPDATE hub_users SET role = ?, "
+            "token_version = token_version + 1, revision = revision + 1, "
+            "updated_at = ? WHERE user_id = ?",
+            (role, utc_now(), user_id),
+        )
+        return HubAuthService._user_by_id(connection, user_id)
+
+    @staticmethod
+    def _touch_login(
+        connection: sqlite3.Connection,
+        user_id: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            "UPDATE hub_users SET last_login_at = ?, "
+            "revision = revision + 1, updated_at = ? WHERE user_id = ?",
+            (now, now, user_id),
+        )
+
+    @staticmethod
+    def _unique_oauth_username(
+        connection: sqlite3.Connection,
+        candidates: list[str],
+    ) -> str:
+        for candidate in candidates:
+            name = candidate.strip()[:64]
+            if not name:
+                continue
+            if HubAuthService._user_by_username(connection, name) is None:
+                return name
+        index = 0
+        while True:
+            name = "user" if index == 0 else f"user{index}"
+            if HubAuthService._user_by_username(connection, name) is None:
+                return name
+            index += 1
+
 
     def list_users(self) -> list[HubUser]:
         with self._connect() as connection:

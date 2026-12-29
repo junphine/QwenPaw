@@ -142,6 +142,94 @@ class RuntimeProxyConfig(BaseModel):
         return self.websocket_max_message_size_mb * 1024 * 1024
 
 
+class OAuth2Config(BaseModel):
+    """Single pure-OAuth2 provider used as the Hub sign-in authority.
+
+    When ``enabled`` is true, local password login, registration and
+    password changes are disabled: every Hub account is created or linked
+    from the external provider's userinfo identity.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    provider_id: str = Field(default="oauth2", min_length=1, max_length=64)
+    provider_name: str = Field(default="Single Sign-On", max_length=120)
+    authorize_url: str | None = None
+    token_url: str | None = None
+    userinfo_url: str | None = None
+    client_id: str | None = Field(default=None, min_length=1, max_length=2048)
+    client_secret_env: str | None = Field(default=None, max_length=256)
+    client_auth: Literal["body", "basic"] = "body"
+    scopes: list[str] = Field(default_factory=lambda: ["profile"])
+    pkce: bool = True
+    subject_field: str = Field(default="sub", min_length=1, max_length=128)
+    username_field: str = Field(default="username", max_length=128)
+    email_field: str = Field(default="email", max_length=128)
+    match_email_local_part: bool = True
+    admin_subjects: list[str] = Field(default_factory=list)
+
+    @field_validator(
+        "authorize_url",
+        "token_url",
+        "userinfo_url",
+    )
+    @classmethod
+    def validate_endpoint(cls, value: str | None) -> str | None:
+        """Require clean absolute HTTP(S) endpoints when configured."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("OAuth2 endpoint must be an absolute HTTP(S) URL")
+        if parsed.username or parsed.password:
+            raise ValueError("OAuth2 endpoint must not contain credentials")
+        if parsed.fragment:
+            raise ValueError("OAuth2 endpoint must not contain a fragment")
+        return stripped
+
+    @field_validator("provider_id")
+    @classmethod
+    def validate_provider_id(cls, value: str) -> str:
+        if not value or any(char in value for char in "/\\%") or any(
+            ord(char) < 32 or ord(char) == 127 for char in value
+        ):
+            raise ValueError("Invalid OAuth2 provider identifier")
+        return value
+
+    @field_validator("admin_subjects")
+    @classmethod
+    def validate_admin_subjects(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for value in values:
+            text = value.strip()
+            if not text:
+                continue
+            if text not in normalized:
+                normalized.append(text)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_required_fields(self) -> OAuth2Config:
+        """Reject an enabled provider missing its mandatory endpoints."""
+        if not self.enabled:
+            return self
+        for field_name in (
+            "authorize_url",
+            "token_url",
+            "userinfo_url",
+            "client_id",
+            "client_secret_env",
+        ):
+            if not getattr(self, field_name):
+                raise ValueError(
+                    f"control_plane.oauth2.{field_name} is required "
+                    "when OAuth2 login is enabled",
+                )
+        return self
+
+
 class ControlPlaneConfig(BaseModel):
     """Configuration-managed control-plane settings."""
 
@@ -155,6 +243,17 @@ class ControlPlaneConfig(BaseModel):
         default_factory=AccessSecurityConfig,
     )
     proxy: RuntimeProxyConfig = Field(default_factory=RuntimeProxyConfig)
+    oauth2: OAuth2Config = Field(default_factory=OAuth2Config)
+
+    @model_validator(mode="after")
+    def validate_oauth2_binding(self) -> ControlPlaneConfig:
+        """OAuth2 login needs a stable public base URL for its callback."""
+        if self.oauth2.enabled and self.public_base_url is None:
+            raise ValueError(
+                "control_plane.public_base_url is required when "
+                "control_plane.oauth2.enabled is true",
+            )
+        return self
 
     @field_validator("public_base_url")
     @classmethod

@@ -4,7 +4,7 @@ if len(sys.argv)==1:
     sys.argv+=[
         "hub",
         "--port",
-        "8088",
+        "8099",
         "--host",
         "0.0.0.0",
         "--force-public"

@@ -11,8 +11,8 @@ import {
   ShieldAlert,
   UserRound,
 } from "lucide-react";
-import { authApi } from "../../api/modules/auth";
-import { setAuthToken } from "../../api/config";
+import { authApi, type AuthStatusResponse } from "../../api/modules/auth";
+import { getApiUrl, setAuthToken } from "../../api/config";
 import { useTheme } from "../../contexts/ThemeContext";
 import { getPostLoginHref } from "../../utils/navigationMode";
 import { getConsoleAssetUrl } from "../../utils/runtimeBasePath";
@@ -37,12 +37,14 @@ export default function LoginPage() {
     password: string;
     invite_code?: string;
   } | null>(null);
+  const [oauth2, setOAuth2] = useState<AuthStatusResponse["oauth2"]>(undefined);
   const { message } = useAppMessage();
   const rawRedirect = searchParams.get("redirect") || "/chat";
   const redirect =
     rawRedirect.startsWith("/") && !rawRedirect.startsWith("//")
       ? rawRedirect
       : "/chat";
+  const oauthOnly = Boolean(oauth2?.enabled);
 
   const finishNavigation = useCallback(
     (target: string) => {
@@ -68,12 +70,32 @@ export default function LoginPage() {
         setRegistrationEnabled(Boolean(res.registration_enabled));
         setIsHub(res.mode === "hub");
         setInvitationEnabled(res.registration_mode === "invite");
-        if (!res.has_users) {
+        setOAuth2(res.oauth2);
+        if (!res.has_users && !res.oauth2?.enabled) {
           setIsRegister(true);
         }
       })
       .catch(() => {});
   }, [finishNavigation, redirect]);
+
+  const oauthCode = searchParams.get("oauth_code");
+
+  useEffect(() => {
+    if (!oauthCode) {
+      return;
+    }
+    authApi
+      .exchangeOAuthCode(oauthCode)
+      .then((res) => {
+        if (res.token) {
+          setAuthToken(res.token);
+          finishNavigation(redirect);
+        }
+      })
+      .catch((err) => {
+        message.error(err instanceof Error ? err.message : t("login.failed"));
+      });
+  }, [oauthCode, finishNavigation, redirect, message, t]);
 
   const submitCredentials = async (values: {
     username: string;
@@ -209,107 +231,133 @@ export default function LoginPage() {
           )}
         </div>
 
-        <Form
-          layout="vertical"
-          onFinish={onFinish}
-          autoComplete="off"
-          size="large"
-        >
-          <Form.Item
-            name="username"
-            rules={[{ required: true, message: t("login.usernameRequired") }]}
-          >
-            <Input
-              prefix={
-                <UserRound
-                  size={16}
-                  style={{
-                    color: "var(--app-text-tertiary)",
-                  }}
-                />
-              }
-              placeholder={t("login.usernamePlaceholder")}
-              autoFocus
-            />
-          </Form.Item>
-
-          <Form.Item
-            name="password"
-            rules={[{ required: true, message: t("login.passwordRequired") }]}
-          >
-            <Input.Password
-              prefix={
-                <LockKeyhole
-                  size={16}
-                  style={{
-                    color: "var(--app-text-tertiary)",
-                  }}
-                />
-              }
-              placeholder={t("login.passwordPlaceholder")}
-            />
-          </Form.Item>
-
-          {isRegister && hasUsers && invitationEnabled && (
-            <Form.Item name="invite_code" rules={[{ required: true }]}>
-              <Input
-                autoComplete="off"
-                maxLength={128}
-                placeholder={t("login.invitationCode")}
-              />
-            </Form.Item>
-          )}
-          {isHub && (
-            <div className={styles.hubDisclaimer}>
-              <div className={styles.disclaimerHeading}>
-                <ShieldAlert size={16} aria-hidden="true" />
-                <span>{t("login.hubDisclaimerTitle")}</span>
-              </div>
-              <ul className={styles.disclaimerPoints}>
-                {[1, 2, 3].map((point) => (
-                  <li key={point}>{t(`login.hubDisclaimerPoint${point}`)}</li>
-                ))}
-              </ul>
-              <Checkbox
-                checked={disclaimerAccepted}
-                aria-label={t("login.hubDisclaimerAccept")}
-                onChange={(event) => {
-                  if (event.target.checked) {
-                    openTerms();
-                    return;
-                  }
-                  setDisclaimerAccepted(false);
-                }}
-              />
-              <span className={styles.consentText}>
-                {t("login.hubDisclaimerAcceptPrefix")}
-                <button type="button" onClick={openTerms}>
-                  {t("login.hubTerms")}
-                </button>
-              </span>
-            </div>
-          )}
-
-          <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
-            <Button
-              type="primary"
-              htmlType="submit"
-              loading={loading}
-              block
-              style={{ height: 44, borderRadius: 8, fontWeight: 500 }}
+        {!oauthOnly && (
+          <>
+            <Form
+              layout="vertical"
+              onFinish={onFinish}
+              autoComplete="off"
+              size="large"
             >
-              {t(isRegister ? "login.register" : "login.submit")}
-            </Button>
-          </Form.Item>
-        </Form>
-        {hasUsers && registrationEnabled && (
+              <Form.Item
+                name="username"
+                rules={[
+                  { required: true, message: t("login.usernameRequired") },
+                ]}
+              >
+                <Input
+                  prefix={
+                    <UserRound
+                      size={16}
+                      style={{
+                        color: "var(--app-text-tertiary)",
+                      }}
+                    />
+                  }
+                  placeholder={t("login.usernamePlaceholder")}
+                  autoFocus
+                />
+              </Form.Item>
+
+              <Form.Item
+                name="password"
+                rules={[
+                  { required: true, message: t("login.passwordRequired") },
+                ]}
+              >
+                <Input.Password
+                  prefix={
+                    <LockKeyhole
+                      size={16}
+                      style={{
+                        color: "var(--app-text-tertiary)",
+                      }}
+                    />
+                  }
+                  placeholder={t("login.passwordPlaceholder")}
+                />
+              </Form.Item>
+
+              {isRegister && hasUsers && invitationEnabled && (
+                <Form.Item name="invite_code" rules={[{ required: true }]}>
+                  <Input
+                    autoComplete="off"
+                    maxLength={128}
+                    placeholder={t("login.invitationCode")}
+                  />
+                </Form.Item>
+              )}
+              {isHub && (
+                <div className={styles.hubDisclaimer}>
+                  <div className={styles.disclaimerHeading}>
+                    <ShieldAlert size={16} aria-hidden="true" />
+                    <span>{t("login.hubDisclaimerTitle")}</span>
+                  </div>
+                  <ul className={styles.disclaimerPoints}>
+                    {[1, 2, 3].map((point) => (
+                      <li key={point}>
+                        {t(`login.hubDisclaimerPoint${point}`)}
+                      </li>
+                    ))}
+                  </ul>
+                  <Checkbox
+                    checked={disclaimerAccepted}
+                    aria-label={t("login.hubDisclaimerAccept")}
+                    onChange={(event) => {
+                      if (event.target.checked) {
+                        openTerms();
+                        return;
+                      }
+                      setDisclaimerAccepted(false);
+                    }}
+                  />
+                  <span className={styles.consentText}>
+                    {t("login.hubDisclaimerAcceptPrefix")}
+                    <button type="button" onClick={openTerms}>
+                      {t("login.hubTerms")}
+                    </button>
+                  </span>
+                </div>
+              )}
+
+              <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
+                <Button
+                  type="primary"
+                  htmlType="submit"
+                  loading={loading}
+                  block
+                  style={{ height: 44, borderRadius: 8, fontWeight: 500 }}
+                >
+                  {t(isRegister ? "login.register" : "login.submit")}
+                </Button>
+              </Form.Item>
+            </Form>
+            {hasUsers && registrationEnabled && (
+              <Button
+                type="link"
+                block
+                onClick={() => setIsRegister((current) => !current)}
+                style={{ marginTop: 14 }}
+              >
+                {isRegister
+                  ? t("login.returnToSignIn")
+                  : t("login.createAccount")}
+              </Button>
+            )}
+          </>
+        )}
+        {oauthOnly && (
           <Button
-            type="link"
+            type="primary"
             block
-            onClick={() => setIsRegister((current) => !current)}
-            style={{ marginTop: 14 }}
+            style={{ height: 44, borderRadius: 8, fontWeight: 500 }}
+            onClick={() => {
+              window.location.href = getApiUrl(
+                `/auth/oauth2/start?redirect=${encodeURIComponent(redirect)}`,
+              );
+            }}
           >
-            {isRegister ? t("login.returnToSignIn") : t("login.createAccount")}
+            {`Continue with ${oauth2?.provider_name || "SSO"}`}
           </Button>
         )}
         {isHub && (

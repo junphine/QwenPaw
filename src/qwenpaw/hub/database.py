@@ -399,6 +399,31 @@ CREATE INDEX IF NOT EXISTS idx_audit_resource_created
 ON hub_audit_events(resource_type, resource_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_extensions_namespace
 ON hub_resource_extensions(namespace, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS hub_user_identities (
+    provider_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES hub_users(user_id),
+    username TEXT,
+    email TEXT,
+    created_at TEXT NOT NULL,
+    last_login_at TEXT,
+    PRIMARY KEY (provider_id, subject)
+);
+
+CREATE INDEX IF NOT EXISTS idx_identities_user
+ON hub_user_identities(user_id);
+
+CREATE TABLE IF NOT EXISTS hub_oauth_login_codes (
+    code_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES hub_users(user_id),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_codes_user
+ON hub_oauth_login_codes(user_id);
 """
 
 _REQUIRED_COLUMNS = {
@@ -462,5 +487,19 @@ _REQUIRED_COLUMNS = {
         "value_json",
         "schema_version",
         "revision",
+    },
+    "hub_user_identities": {
+        "provider_id",
+        "subject",
+        "user_id",
+        "created_at",
+        "last_login_at",
+    },
+    "hub_oauth_login_codes": {
+        "code_hash",
+        "user_id",
+        "created_at",
+        "expires_at",
+        "used_at",
     },
 }

@@ -55,6 +55,14 @@ class PasswordChangeBody(BaseModel):
     new_password: str = Field(min_length=8, max_length=1024)
 
 
+class OAuth2ExchangeBody(BaseModel):
+    """Finalize an OAuth2 login with a single-use browser code."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=256)
+
+
 class HubSettingsBody(BaseModel):
     """Atomic administrator update for the complete Hub configuration."""
 

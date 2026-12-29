@@ -16,6 +16,11 @@ export interface AuthStatusResponse {
   bootstrap_required?: boolean;
   registration_enabled?: boolean;
   registration_mode?: "open" | "invite" | "closed";
+  password_login_enabled?: boolean;
+  oauth2?: {
+    enabled: boolean;
+    provider_name?: string | null;
+  };
 }
 
 export interface AuthUserResponse {
@@ -70,6 +75,18 @@ export const authApi = {
       throw new Error(
         await responseErrorMessage(res, "Failed to load current user"),
       );
+    }
+    return res.json();
+  },
+
+  exchangeOAuthCode: async (code: string): Promise<LoginResponse> => {
+    const res = await fetch(getApiUrl("/auth/oauth2/exchange"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    if (!res.ok) {
+      throw new Error(await responseErrorMessage(res, "OAuth2 login failed"));
     }
     return res.json();
   },

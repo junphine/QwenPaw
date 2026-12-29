@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -25,6 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -53,12 +55,18 @@ from .api_models import (
     CredentialsBody,
     DockerImagePullBody,
     HubSettingsBody,
+    OAuth2ExchangeBody,
     PasswordChangeBody,
     RuntimeCreateBody,
 )
 from ..user_assets.avatars import AvatarStore
 from ..user_assets.avatar_routes import avatar_router
-from .auth import HubAuthService, HubDatabaseBusyError, HubUser
+from .auth import (
+    HubAuthService,
+    HubDatabaseBusyError,
+    HubOAuthIdentityConflictError,
+    HubUser,
+)
 from .platform_access import HubPlatformConnections, mount_platform_routes
 from .bootstrap import get_hub_root
 from .config import HubConfig, HubConfigStore
@@ -104,6 +112,18 @@ from .model_service.routes import governance_router
 from .model_service.listener import ModelListener
 from .model_service.runtime_policy import require_model_route
 from . import websocket_proxy
+from .oauth2_auth import (
+    OAUTH2_STATE_COOKIE,
+    OAUTH2_STATE_PURPOSE,
+    OAuth2Error,
+    build_authorize_url,
+    exchange_code,
+    fetch_userinfo,
+    generate_flow,
+    state_ttl,
+    username_candidates,
+    userinfo_subject,
+)
 
 # HTTP semantics for each structured invitation rejection reason. The
 # user-facing message lives next to the reason in invitations.py.
@@ -376,6 +396,25 @@ def create_hub_app(  # pylint: disable=too-many-statements
             )
         return user
 
+    def oauth2_enabled() -> bool:
+        return app.state.hub_config.control_plane.oauth2.enabled
+
+    def oauth2_config():
+        return app.state.hub_config.control_plane.oauth2
+
+    def public_base_url() -> str:
+        return (
+            app.state.hub_config.control_plane.public_base_url or ""
+        ).rstrip("/")
+
+    def oauth2_callback_url() -> str:
+        return f"{public_base_url()}/api/auth/oauth2/callback"
+
+    def _safe_redirect(value: str | None) -> str:
+        if not value or not value.startswith("/") or value.startswith("//"):
+            return "/chat"
+        return value
+
     def require_auth_access(request: Request, action: str) -> str:
         client_ip = access_security.client_ip(request)
         if access_security.is_blacklisted(client_ip):
@@ -585,6 +624,7 @@ def create_hub_app(  # pylint: disable=too-many-statements
             require_user,
             require_admin,
             record_audit,
+            oauth2_enabled,
         ),
     )
     app.state.model_listener = model_listener
@@ -659,6 +699,12 @@ def create_hub_app(  # pylint: disable=too-many-statements
     @app.get("/api/auth/status")
     async def auth_status() -> dict[str, object]:
         result = await run_in_threadpool(hub_auth.status)
+        oauth2 = oauth2_config()
+        result["password_login_enabled"] = not oauth2.enabled
+        result["oauth2"] = {
+            "enabled": oauth2.enabled,
+            "provider_name": oauth2.provider_name if oauth2.enabled else None,
+        }
         return result
 
     @app.post("/api/auth/register")
@@ -666,6 +712,11 @@ def create_hub_app(  # pylint: disable=too-many-statements
         body: CredentialsBody,
         request: Request,
     ) -> dict[str, object]:
+        if oauth2_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="Local registration is disabled; use single sign-on.",
+            )
         client_ip = require_auth_access(request, "registration")
         access_security.record_attempt("registration", client_ip)
         try:
@@ -740,6 +791,11 @@ def create_hub_app(  # pylint: disable=too-many-statements
         body: CredentialsBody,
         request: Request,
     ) -> dict[str, object]:
+        if oauth2_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="Local password login is disabled; use single sign-on.",
+            )
         client_ip = require_auth_access(request, "login")
         try:
             user, token = await run_in_threadpool(
@@ -781,6 +837,147 @@ def create_hub_app(  # pylint: disable=too-many-statements
             "user": user.to_dict(),
         }
 
+    @app.get("/api/auth/oauth2/start")
+    async def oauth2_start(
+        request: Request,
+        redirect: str | None = Query(default=None, max_length=1024),
+    ) -> RedirectResponse:
+        """Begin the external OAuth2 authorization-code login."""
+        cfg = oauth2_config()
+        if not cfg.enabled:
+            raise HTTPException(
+                status_code=404,
+                detail="OAuth2 login is not configured.",
+            )
+        target = _safe_redirect(redirect)
+        state, verifier = generate_flow(cfg.pkce)
+        payload = {
+            "purpose": OAUTH2_STATE_PURPOSE,
+            "state": state,
+            "ver": verifier,
+            "redirect": target,
+            "exp": int(time.time()) + state_ttl(),
+        }
+        signed = hub_auth.sign_token_payload(payload)
+        response = RedirectResponse(
+            build_authorize_url(cfg, oauth2_callback_url(), state, verifier),
+            status_code=302,
+        )
+        response.set_cookie(
+            OAUTH2_STATE_COOKIE,
+            signed,
+            max_age=state_ttl(),
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path="/api/auth/oauth2",
+        )
+        return response
+
+    @app.get(
+        "/api/auth/oauth2/callback",
+        include_in_schema=False,
+    )
+    async def oauth2_callback(
+        request: Request,
+        code: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+    ) -> Response:
+        """Verify the provider callback and finalize the login."""
+        cfg = oauth2_config()
+        if not cfg.enabled:
+            raise HTTPException(
+                status_code=404,
+                detail="OAuth2 login is not configured.",
+            )
+        client_ip = require_auth_access(request, "login")
+        try:
+            if not code or not state:
+                raise OAuth2Error("OAuth2 callback is missing code or state.")
+            signed = request.cookies.get(OAUTH2_STATE_COOKIE, "")
+            payload = hub_auth.read_token_payload(signed)
+            if (
+                payload is None
+                or payload.get("purpose") != OAUTH2_STATE_PURPOSE
+            ):
+                raise OAuth2Error("OAuth2 login session expired; try again.")
+            if payload.get("state") != state:
+                raise OAuth2Error("OAuth2 state mismatch.")
+            verifier = payload.get("ver")
+            tokens = await exchange_code(cfg, code, oauth2_callback_url(), verifier)
+            userinfo = await fetch_userinfo(cfg, tokens["access_token"])
+            subject = userinfo_subject(cfg, userinfo)
+            candidates = username_candidates(cfg, userinfo)
+            user = await run_in_threadpool(
+                hub_auth.ensure_oauth_user,
+                provider_id=cfg.provider_id,
+                subject=subject,
+                username_candidates=candidates,
+                admin_subjects=set(cfg.admin_subjects),
+            )
+            login_code = await run_in_threadpool(
+                hub_auth.issue_oauth_login_code,
+                user.user_id,
+            )
+        except HubOAuthIdentityConflictError as exc:
+            access_security.record_attempt("login", client_ip)
+            await record_auth_event(
+                "auth.oauth2",
+                "unknown",
+                client_ip,
+                outcome="failure",
+                reason=str(exc),
+            )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OAuth2Error, PermissionError) as exc:
+            access_security.record_attempt("login", client_ip)
+            await record_auth_event(
+                "auth.oauth2",
+                "unknown",
+                client_ip,
+                outcome="failure",
+                reason=str(exc),
+            )
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        access_security.clear("login", client_ip)
+        await record_auth_event(
+            "auth.oauth2",
+            user.username,
+            client_ip,
+            outcome="success",
+            user=user,
+        )
+        target = _safe_redirect(str(payload.get("redirect") or "/chat"))
+        base = public_base_url() or str(request.base_url).rstrip("/")
+        return RedirectResponse(
+            f"{base}/login?oauth_code={quote(login_code)}"
+            f"&redirect={quote(target)}",
+            status_code=302,
+        )
+
+    @app.post("/api/auth/oauth2/exchange")
+    async def oauth2_exchange(
+        body: OAuth2ExchangeBody,
+    ) -> dict[str, object]:
+        """Exchange a single-use login code for a Hub bearer token."""
+        if not oauth2_enabled():
+            raise HTTPException(
+                status_code=404,
+                detail="OAuth2 login is not configured.",
+            )
+        try:
+            user = await run_in_threadpool(
+                hub_auth.redeem_oauth_login_code,
+                body.code,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {
+            "token": hub_auth.create_token(user),
+            "username": user.username,
+            "user": user.to_dict(),
+        }
+
     @app.get("/api/hub/me")
     async def current_identity(
         user: HubUser = Depends(require_user),
@@ -792,6 +989,11 @@ def create_hub_app(  # pylint: disable=too-many-statements
         body: PasswordChangeBody,
         user: HubUser = Depends(require_user),
     ) -> dict[str, object]:
+        if oauth2_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="Local passwords are disabled; use single sign-on.",
+            )
         updated = await run_in_threadpool(
             hub_auth.change_password,
             user.user_id,

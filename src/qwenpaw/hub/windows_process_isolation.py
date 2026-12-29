@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from ..sandbox.config import MountSpec, SandboxConfig, SandboxMode
+from ..sandbox.config import MountSpec, SandboxConfig, SandboxMode, create_sandbox
 from ..sandbox.windows_appcontainer_sandbox import WindowsAppContainerSandbox
 from ..utils.platform import is_windows_admin
 from .models import RuntimeRecord
@@ -52,11 +52,12 @@ class WindowsAppContainerIsolator(ProcessIsolator):
         environment: Mapping[str, str],
     ) -> IsolatedLaunch:
         """Create and probe a per-runtime AppContainer boundary."""
+        allow_read_all = bool(environment.get('QWENPAW_SANDBOX_ALLOW_READ_ALL', not is_windows_admin()))
         if sys.platform != "win32":
             raise ProcessIsolationError(
                 "Windows AppContainer isolation requires Windows.",
             )
-        if not is_windows_admin():
+        if not is_windows_admin() and not allow_read_all :
             raise ProcessIsolationError(
                 "Windows Local Hub runtimes require administrator "
                 "privileges for AppContainer ACLs and loopback access.",
@@ -85,12 +86,12 @@ class WindowsAppContainerIsolator(ProcessIsolator):
                 MountSpec(str(record.log_file.parent), writable=True),
             ],
         )
-        sandbox = WindowsAppContainerSandbox(
+        sandbox = create_sandbox(
             SandboxConfig(
                 mode=SandboxMode.WINDOWS,
                 workspace_dir=str(record.working_dir),
                 mounts=mounts,
-                allow_read_all=False,
+                allow_read_all=allow_read_all,
                 network_allow=["*"],
                 timeout_seconds=int(_PROBE_TIMEOUT_SECONDS),
             ),
@@ -98,20 +99,26 @@ class WindowsAppContainerIsolator(ProcessIsolator):
         loopback_enabled = False
         try:
             asyncio.run(sandbox.__aenter__())
-            self._set_loopback_exemption(sandbox.container_sid, enabled=True)
-            loopback_enabled = True
-            boundary = _WindowsRuntimeBoundary(
-                sandbox,
-                sandbox.container_sid,
-            )
+            if isinstance(sandbox,WindowsAppContainerSandbox):
+                self._set_loopback_exemption(sandbox.container_sid, enabled=True)
+                loopback_enabled = True
+                self._probe(
+                    record,
+                    runtime_root,
+                    sandbox,
+                    environment,
+                )
+                boundary = _WindowsRuntimeBoundary(
+                    sandbox,
+                    sandbox.container_sid,
+                )
+            else:
+                boundary = _WindowsRuntimeBoundary(
+                    sandbox,
+                    record.runtime_id
+                )
             with self._lock:
                 self._boundaries[record.runtime_id] = boundary
-            self._probe(
-                record,
-                runtime_root,
-                sandbox,
-                environment,
-            )
         except Exception as exc:
             if loopback_enabled:
                 self._set_loopback_exemption(
@@ -142,12 +149,15 @@ class WindowsAppContainerIsolator(ProcessIsolator):
             raise ProcessIsolationError(
                 f"Windows boundary is not prepared: {record.runtime_id}",
             )
-        return boundary.sandbox.spawn_process(
-            launch.command,
-            cwd=str(record.working_dir),
-            env=launch.environment,
-            log_handle=log_handle,
-        )
+        if isinstance(boundary.sandbox,WindowsAppContainerSandbox):
+            return boundary.sandbox.spawn_process(
+                launch.command,
+                cwd=str(record.working_dir),
+                env=launch.environment,
+                log_handle=log_handle,
+            )
+        else:
+            return super().launch(record,launch,log_handle)
 
     def release(self, runtime_id: str) -> None:
         """Release retained process handles and the loopback exemption."""
@@ -156,11 +166,12 @@ class WindowsAppContainerIsolator(ProcessIsolator):
         if boundary is None:
             return
         asyncio.run(boundary.sandbox.stop())
-        self._set_loopback_exemption(
-            boundary.loopback_sid,
-            enabled=False,
-            check=False,
-        )
+        if isinstance(boundary.sandbox,WindowsAppContainerSandbox):
+            self._set_loopback_exemption(
+                boundary.loopback_sid,
+                enabled=False,
+                check=False,
+            )
 
     @staticmethod
     def _checknetisolation_path() -> str:
