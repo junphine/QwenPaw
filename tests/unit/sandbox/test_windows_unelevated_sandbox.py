@@ -15,6 +15,7 @@ Test structure:
 
 import asyncio
 import ctypes
+import os
 import sys
 import types
 from unittest.mock import MagicMock, patch
@@ -71,6 +72,7 @@ from qwenpaw.sandbox import (
 from qwenpaw.sandbox.windows_unelevated_sandbox import (
     _WC,
     WindowsUnelevatedSandbox,
+    _add_write_allow_ace_recursive,
     _build_shell_command_line,
     _compute_config_fingerprint,
     _make_env_block,
@@ -312,6 +314,58 @@ class TestRandomCapSid:
         sid1 = _make_random_cap_sid_string()
         sid2 = _make_random_cap_sid_string()
         assert sid1 != sid2
+
+
+# ============================================================================
+# Recursive write-ACE propagation
+# ============================================================================
+
+
+class TestRecursiveWriteAce:
+    """Test _add_write_allow_ace_recursive walks mounts and patches stragglers."""
+
+    @patch(
+        "qwenpaw.sandbox.windows_unelevated_sandbox._dacl_has_write_sid",
+        return_value=False,
+    )
+    @patch(
+        "qwenpaw.sandbox.windows_unelevated_sandbox._add_write_allow_ace",
+        return_value=True,
+    )
+    def test_propagates_to_dirs_and_files(self, mock_add, mock_has, tmp_path):
+        """Every directory and file lacking the SID is patched."""
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "nested").mkdir()
+        (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+        (tmp_path / "sub" / "b.txt").write_text("y", encoding="utf-8")
+
+        _add_write_allow_ace_recursive(str(tmp_path), ctypes.c_void_p(1))
+
+        called = {os.path.normcase(args[0][0]) for args in mock_add.call_args_list}
+        assert called == {
+            os.path.normcase(str(tmp_path)),
+            os.path.normcase(str(tmp_path / "sub")),
+            os.path.normcase(str(tmp_path / "sub" / "nested")),
+            os.path.normcase(str(tmp_path / "a.txt")),
+            os.path.normcase(str(tmp_path / "sub" / "b.txt")),
+        }
+
+    @patch(
+        "qwenpaw.sandbox.windows_unelevated_sandbox._dacl_has_write_sid",
+        return_value=True,
+    )
+    @patch(
+        "qwenpaw.sandbox.windows_unelevated_sandbox._add_write_allow_ace",
+        return_value=True,
+    )
+    def test_skips_paths_already_granted(self, mock_add, mock_has, tmp_path):
+        """Paths whose DACL already grants the SID are left untouched."""
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "f.txt").write_text("x", encoding="utf-8")
+
+        _add_write_allow_ace_recursive(str(tmp_path), ctypes.c_void_p(1))
+
+        mock_add.assert_not_called()
 
 
 # ============================================================================

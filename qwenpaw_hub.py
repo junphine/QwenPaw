@@ -7,7 +7,9 @@ if len(sys.argv)==1:
         "8099",
         "--host",
         "0.0.0.0",
-        "--force-public"
+        "--force-public",
+        "--config",
+        "qwenpaw_hub.yaml",
     ]
 print(sys.argv)
 from qwenpaw.cli.main import cli

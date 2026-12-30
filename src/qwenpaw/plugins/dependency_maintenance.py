@@ -12,6 +12,7 @@ from contextvars import ContextVar
 import errno
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import sys
@@ -312,10 +313,42 @@ def state_root():
     return _STATE_ROOT
 
 
+# Long-path threshold mirrors media_paths.WINDOWS_MAX_DIR_PATH: coordination
+# descendants (hashed identity, reader namespaces, leases) routinely exceed the
+# 260-character Win32 limit when Windows long paths are disabled, and the
+# resulting CreateFileW ERROR_PATH_NOT_FOUND surfaces as FileNotFoundError.
+_WINDOWS_LONG_PATH_UNITS = 248
+
+
+def _io_path(path):
+    """Return an extended-length (``\\\\?\\``) path only when necessary.
+
+    Coordination state roots are always absolute, so only drive and UNC
+    prefixes are extended. This module is loaded by absolute path before
+    importing qwenpaw, so the verbatim conversion is inlined from
+    ``utils.media_paths`` instead of imported.
+    """
+    if os.name != "nt":
+        return Path(path)
+    text = os.fspath(path)
+    if len(text.encode("utf-16-le", "surrogatepass")) // 2 < _WINDOWS_LONG_PATH_UNITS:
+        return Path(text)
+    native = ntpath.normpath(text.replace("/", "\\"))
+    if native.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(native)
+    if native.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + native[2:])
+    if len(native) >= 3 and native[1] == ":" and native[2] == "\\":
+        return Path("\\\\?\\" + native)
+    return Path(text)
+
+
 def _sidecar(site, suffix):
     root = canonical(site)
     identity = hashlib.sha256(os.fsencode(root)).hexdigest()
-    return state_root() / identity / f".{root.name}.dependencies{suffix}"
+    return _io_path(
+        state_root() / identity / f".{root.name}.dependencies{suffix}",
+    )
 
 
 def marker(site):
@@ -329,7 +362,7 @@ def repair_marker(site):
 def _authorized(path):
     try:
         operation_id, token = current_capability().split(":", 1)
-        value = json.loads(path.read_text())
+        value = json.loads(_io_path(path).read_text())
         return (
             value["id"] == operation_id
             and value["token_hash"]
@@ -403,6 +436,7 @@ def _try_lock(descriptor):
 
 
 def _open_lock(path):
+    path = _io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
 
@@ -470,7 +504,7 @@ def prepare_reader_scope(sites, scope):
         for gate in (_gate(site), _admission_gate(site)):
             descriptor = _open_lock(gate)
             os.close(descriptor)
-        directory = _readers_dir(site) / scope
+        directory = _io_path(_readers_dir(site) / scope)
         directory.mkdir(parents=True, exist_ok=True)
         directories.append(directory)
     return directories
@@ -538,7 +572,9 @@ def _publish_reader(root):
     directory = _readers_dir(root)
     if scope := reader_scope():
         directory /= scope
-    path = directory / (str(os.getpid()) + "-" + uuid4().hex + ".lease")
+    path = _io_path(
+        directory / (str(os.getpid()) + "-" + uuid4().hex + ".lease"),
+    )
     descriptor = _open_lock(path)
     try:
         if not _try_lock(descriptor):
@@ -603,19 +639,22 @@ def host_sites():
 def live_readers(sites, ignore_pid=None):
     readers = []
     for root in sites:
-        directory = _readers_dir(root)
+        directory = _io_path(_readers_dir(root))
         if not directory.is_dir():
             continue
         paths = list(directory.glob("*.lease"))
         for namespace in directory.iterdir():
+            namespace = _io_path(namespace)
             if namespace.name.endswith(".lease"):
                 continue
             if namespace.is_symlink():
                 raise RuntimeError("DEPENDENCY_LEASE_INVALID")
             if namespace.is_dir():
-                paths.extend(namespace.glob("*.lease"))
+                paths.extend(_io_path(entry) for entry in namespace.glob("*.lease"))
         scope = reader_scope()
+        scope_dir = _io_path(directory / scope) if scope else None
         for path in paths:
+            path = _io_path(path)
             try:
                 descriptor = os.open(
                     path,
@@ -643,7 +682,7 @@ def live_readers(sites, ignore_pid=None):
                         readers.append(value)
             finally:
                 os.close(descriptor)
-            if stale and (not scope or path.parent == directory / scope):
+            if stale and (scope_dir is None or path.parent == scope_dir):
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:

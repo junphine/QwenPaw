@@ -21,11 +21,11 @@ from .linux_sandbox import LinuxSandbox, _generate_sandbox_script
 from .local_sandbox import NoneSandbox
 from .macos_sandbox import MacOSSandbox
 from .windows_appcontainer_sandbox import WindowsAppContainerSandbox
-from .windows_appcontainer_sandbox import WindowsSandboxProcess
 from .windows_elevated_sandbox import WindowsElevatedSandbox
 from .windows_elevated_sandbox import _create_process_with_token
 from .windows_unelevated_sandbox import WindowsUnelevatedSandbox
 from .windows_unelevated_sandbox import _create_process_as_user
+from .windows_process import WindowsSandboxProcess
 
 
 if sys.platform == f"win32":

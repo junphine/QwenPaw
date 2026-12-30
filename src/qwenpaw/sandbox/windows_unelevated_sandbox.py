@@ -32,7 +32,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from contextvars import copy_context
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, IO, List, Optional, Sequence, Tuple
 
 from ..utils.shell_resources import (
     ShellOutputBuffer,
@@ -40,6 +40,7 @@ from ..utils.shell_resources import (
 )
 
 from ._cleanup_logging import cleanup_errors, cleanup_logging
+from .windows_process import WindowsSandboxProcess
 
 if sys.platform == "win32" or TYPE_CHECKING:
     import msvcrt
@@ -113,6 +114,10 @@ class _WC:
     # Token information classes
     TokenGroups = 2
     TokenDefaultDacl = 6
+
+    # Token access rights
+    TOKEN_QUERY = 0x0008
+    TOKEN_ADJUST_DEFAULT = 0x0080
 
     # SE_GROUP_LOGON_ID attribute
     SE_GROUP_LOGON_ID = 0xC0000000
@@ -837,15 +842,18 @@ def _build_explicit_access(
 def _set_default_dacl(
     h_token: ctypes.wintypes.HANDLE,
     sid_ptrs: List[ctypes.c_void_p],
-) -> None:
+) -> bool:
     """Sets the token's default DACL so child objects are accessible.
 
     Args:
         h_token: Handle to the token to modify.
         sid_ptrs: List of PSID pointers to grant GENERIC_ALL.
+
+    Returns:
+        True if the default DACL was set successfully.
     """
     if not sid_ptrs:
-        return
+        return False
     advapi32 = _get_advapi32()
     kernel32 = _get_kernel32()
 
@@ -863,10 +871,10 @@ def _set_default_dacl(
     )
     if rc != 0:
         logger.warning("SetEntriesInAclW for default DACL failed: rc=%d", rc)
-        return
+        return False
 
     info = _TOKEN_DEFAULT_DACL(DefaultDacl=new_dacl)
-    advapi32.SetTokenInformation(
+    ok = advapi32.SetTokenInformation(
         h_token,
         _WC.TokenDefaultDacl,
         ctypes.byref(info),
@@ -874,6 +882,82 @@ def _set_default_dacl(
     )
     if new_dacl:
         kernel32.LocalFree(new_dacl)
+    if not ok:
+        logger.warning(
+            "SetTokenInformation(TokenDefaultDacl) failed: error=%d",
+            ctypes.get_last_error(),
+        )
+        return False
+    return True
+
+
+def _current_logon_sid_bytes() -> bytes:
+    """Return this process's logon SID bytes, or ``b""`` on failure."""
+    advapi32 = _get_advapi32()
+    kernel32 = _get_kernel32()
+    h_token = ctypes.wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(),
+        _WC.TOKEN_QUERY,
+        ctypes.byref(h_token),
+    ):
+        return b""
+    try:
+        try:
+            return _get_logon_sid_bytes(h_token)
+        except OSError:
+            return b""
+    finally:
+        kernel32.CloseHandle(h_token)
+
+
+def _apply_default_dacl_to_process(
+    h_process: ctypes.wintypes.HANDLE,
+    cap_psid: ctypes.c_void_p,
+) -> bool:
+    """Set the suspended child's default DACL to the restricting SIDs.
+
+    ``CreateProcessAsUserW`` mints a fresh primary token for the child whose
+    default DACL is a system fallback (owner + SYSTEM + Administrators) rather
+    than the restricted token's configured DACL. Objects the child then creates
+    carry that fallback, which grants none of the WRITE_RESTRICTED restricting
+    SIDs and so is unwritable by the sandbox. Rebuild the default DACL from the
+    capability SID (plus the logon SID and Everyone, which are stable in this
+    session) and apply it to the child token before it is resumed, so every
+    object the child creates is writable.
+    """
+    advapi32 = _get_advapi32()
+    kernel32 = _get_kernel32()
+
+    sids: List[ctypes.c_void_p] = [cap_psid]
+    buffers: List[ctypes.Array] = []
+
+    logon_bytes = _current_logon_sid_bytes()
+    if logon_bytes:
+        logon_buf = (ctypes.c_ubyte * len(logon_bytes))(*logon_bytes)
+        buffers.append(logon_buf)
+        sids.append(ctypes.cast(logon_buf, ctypes.c_void_p))
+
+    everyone_bytes = _create_well_known_sid(_WC.WinWorldSid)
+    everyone_buf = (ctypes.c_ubyte * len(everyone_bytes))(*everyone_bytes)
+    buffers.append(everyone_buf)
+    sids.append(ctypes.cast(everyone_buf, ctypes.c_void_p))
+
+    h_child = ctypes.wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        h_process,
+        _WC.TOKEN_ADJUST_DEFAULT,
+        ctypes.byref(h_child),
+    ):
+        logger.warning(
+            "OpenProcessToken(child) failed: error=%d",
+            ctypes.get_last_error(),
+        )
+        return False
+    try:
+        return _set_default_dacl(h_child, sids)
+    finally:
+        kernel32.CloseHandle(h_child)
 
 
 def _enable_privilege(h_token: ctypes.wintypes.HANDLE, name: str) -> bool:
@@ -1522,6 +1606,131 @@ def _add_write_allow_ace(path: str, cap_psid: ctypes.c_void_p) -> bool:
     )
 
 
+def _dacl_has_write_sid(path: str, cap_psid: ctypes.c_void_p) -> bool:
+    """Return whether *path*'s DACL already grants the write mask to the SID.
+
+    Avoids rewriting the ACL of every descendant on each initialization, which
+    would be both slow and needlessly churn security descriptors.
+    """
+    advapi32 = _get_advapi32()
+    kernel32 = _get_kernel32()
+
+    p_sd = ctypes.c_void_p()
+    p_dacl = ctypes.c_void_p()
+    try:
+        rc = advapi32.GetNamedSecurityInfoW(
+            ctypes.c_wchar_p(path),
+            _WC.SE_FILE_OBJECT,
+            _WC.DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            ctypes.byref(p_dacl),
+            None,
+            ctypes.byref(p_sd),
+        )
+        if rc != 0 or not p_dacl.value:
+            return False
+
+        class _ACL_SIZE_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("AceCount", ctypes.wintypes.DWORD),
+                ("AclBytesInUse", ctypes.wintypes.DWORD),
+                ("AclBytesFree", ctypes.wintypes.DWORD),
+            ]
+
+        acl_info = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            p_dacl,
+            ctypes.byref(acl_info),
+            ctypes.sizeof(acl_info),
+            2,  # AclSizeInformation
+        ):
+            return False
+
+        for i in range(acl_info.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not advapi32.GetAce(p_dacl, i, ctypes.byref(ace_ptr)):
+                continue
+            if ace_ptr.value is None:
+                continue
+            # ACCESS_ALLOWED_ACE_TYPE == 0; mask lives at byte offset 4 and
+            # the SID begins at offset 8 within an ACCESS_ALLOWED_ACE.
+            ace_type = ctypes.cast(
+                ace_ptr,
+                ctypes.POINTER(ctypes.c_ubyte),
+            )[0]
+            if ace_type != 0:
+                continue
+            mask = ctypes.cast(ace_ptr, ctypes.POINTER(ctypes.wintypes.DWORD))[1]
+            sid_ptr = ctypes.c_void_p(ace_ptr.value + 8)
+            if advapi32.IsValidSid(sid_ptr) and advapi32.EqualSid(
+                sid_ptr,
+                cap_psid,
+            ):
+                if (mask & _WC.WRITE_ALLOW_MASK) == _WC.WRITE_ALLOW_MASK:
+                    return True
+        return False
+    finally:
+        if p_sd:
+            kernel32.LocalFree(p_sd)
+
+
+def _add_write_allow_ace_recursive(
+    root: str,
+    cap_psid: ctypes.c_void_p,
+) -> None:
+    """Propagate the write-allow ACE to every existing descendant of *root*.
+
+    The capability SID changes on each sandbox initialization, and a
+    WRITE_RESTRICTED token can only write where one of its restricting SIDs is
+    explicitly allowed. Descendants created before this sandbox (or under an
+    earlier capability SID, or with a protected DACL) do not inherit the mount
+    root's ACE, so they must be patched directly. Failures are logged and
+    skipped; a later initialization retries them.
+    """
+    if not os.path.isdir(root):
+        return
+
+    visited: set = set()
+    for dirpath, dirnames, filenames in os.walk(
+        root,
+        topdown=True,
+        followlinks=False,
+    ):
+        real = os.path.realpath(dirpath)
+        if real in visited:
+            # A junction/reparse cycle: do not descend again.
+            dirnames[:] = []
+            continue
+        visited.add(real)
+
+        # Skip symbolic links outright; os.walk does not follow them, but the
+        # entries would otherwise be re-ACLed as if they were local children.
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(dirpath, name))
+        ]
+
+        if not _dacl_has_write_sid(dirpath, cap_psid):
+            if not _add_write_allow_ace(dirpath, cap_psid):
+                logger.warning(
+                    "Failed to set recursive write ACE on directory: %s",
+                    dirpath,
+                )
+
+        for name in filenames:
+            child = os.path.join(dirpath, name)
+            if os.path.islink(child):
+                continue
+            if not _dacl_has_write_sid(child, cap_psid):
+                if not _add_write_allow_ace(child, cap_psid):
+                    logger.warning(
+                        "Failed to set recursive write ACE on file: %s",
+                        child,
+                    )
+
+
 def _set_path_ace(
     path: str,
     psid: ctypes.c_void_p,
@@ -1688,7 +1897,8 @@ def _create_restricted_token(
         )
 
     try:
-        _set_default_dacl(new_token, [cap_psid, logon_ptr, everyone_ptr])
+        if not _set_default_dacl(new_token, [cap_psid, logon_ptr, everyone_ptr]):
+            logger.warning("Failed to set default DACL on restricted token")
         if not _enable_privilege(new_token, _WC.SE_CHANGE_NOTIFY_NAME):
             logger.warning("Failed to enable SeChangeNotifyPrivilege on token")
     except Exception:
@@ -1863,7 +2073,8 @@ def _create_process_as_user(
     env: Dict[str, str],
     shell_executable: Optional[str] = None,
     *,
-    stdio: tuple[int, int, int] | None = None,
+    stdio: tuple[int | None, int, int] | None = None,
+    cap_psid: Optional[ctypes.c_void_p] = None,
 ) -> Tuple[
     int,
     ctypes.wintypes.HANDLE,
@@ -1947,6 +2158,13 @@ def _create_process_as_user(
             kernel32.CloseHandle(stdout_read)
             kernel32.CloseHandle(stderr_read)
         raise OSError(f"CreateProcessAsUserW failed: error={err}")
+
+    # CreateProcessAsUserW gives the child a fresh primary token whose default
+    # DACL is a system fallback (owner + SYSTEM + Administrators), so objects
+    # the child creates would be unwritable by the WRITE_RESTRICTED token.
+    # Re-apply the restricted token's default DACL before resuming the child.
+    if cap_psid is not None:
+        _apply_default_dacl_to_process(pi.hProcess, cap_psid)
 
     h_job = _create_job_object()
     if h_job:
@@ -2283,6 +2501,11 @@ class WindowsUnelevatedSandbox(WindowsSandboxBase):
                     for e in meta.get("acl_entries", [])
                 ]
 
+                # Re-propagate the reused capability SID to mount roots and
+                # descendants; it is idempotent (SET_ACCESS) and repairs any
+                # subtree whose DACL stopped carrying the SID between runs.
+                self._apply_mount_acls(workspace, record=False)
+
                 # Update owner_pid in the metadata file
                 self._metadata_path = _save_unelevated_metadata(
                     sandbox_name,
@@ -2340,8 +2563,13 @@ class WindowsUnelevatedSandbox(WindowsSandboxBase):
             self._acl_entries,
         )
 
-    def _apply_mount_acls(self, workspace: str) -> None:
-        """Applies write-allow ACEs on configured mounts."""
+    def _apply_mount_acls(self, workspace: str, *, record: bool = True) -> None:
+        """Applies write-allow ACEs on configured mounts.
+
+        The ACE is set on each mount root and then propagated recursively to
+        pre-existing descendants, which may predate this sandbox instance or
+        carry a protected DACL that does not inherit the root ACE.
+        """
         assert self._cap_psid is not None
         ws_abs = os.path.abspath(workspace)
         for mount in self._config.mounts:
@@ -2353,11 +2581,13 @@ class WindowsUnelevatedSandbox(WindowsSandboxBase):
             if mount_path == ws_abs:
                 continue
             if _add_write_allow_ace(mount_path, self._cap_psid):
-                self._acl_entries.append(
-                    _AclEntry(mount_path, "allow_write", "cap"),
-                )
+                if record:
+                    self._acl_entries.append(
+                        _AclEntry(mount_path, "allow_write", "cap"),
+                    )
             else:
                 logger.warning("Failed to set ACE on mount: %s", mount_path)
+            _add_write_allow_ace_recursive(mount_path, self._cap_psid)
 
     async def execute(
         self,
@@ -2391,6 +2621,7 @@ class WindowsUnelevatedSandbox(WindowsSandboxBase):
                 effective_cwd,
                 env,
                 self._config.shell_executable,
+                cap_psid=self._cap_psid,
             )
             self._process_handle = h_proc
             await watch_shell_process_async(pid)
@@ -2432,6 +2663,56 @@ class WindowsUnelevatedSandbox(WindowsSandboxBase):
         finally:
             self._process_handle = None
             self._job_handle = None
+
+    def spawn_process(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: str,
+        env: Dict[str, str],
+        log_handle: IO[str] | IO[bytes],
+        stdin_handle: IO[bytes] | None = None,
+    ) -> WindowsSandboxProcess:
+        """Start a long-running process under the restricted token.
+
+        Redirects the child's stdout/stderr to ``log_handle`` and, when
+        provided, reads stdin from ``stdin_handle``. The process is
+        created suspended, assigned to a kill-on-close Job Object, then
+        resumed; the returned ``WindowsSandboxProcess`` exposes
+        ``poll``/``wait``/``terminate``/``kill``.
+        """
+        if self._h_token is None:
+            raise RuntimeError("Unelevated sandbox is not initialized")
+
+        stdout_handle = msvcrt.get_osfhandle(log_handle.fileno())
+        input_handle = (
+            msvcrt.get_osfhandle(stdin_handle.fileno())
+            if stdin_handle is not None
+            else None
+        )
+        handles: tuple[int | None, int, int] = (
+            input_handle,
+            stdout_handle,
+            stdout_handle,
+        )
+        for handle in set(handles):
+            if handle is not None:
+                os.set_handle_inheritable(handle, True)
+        try:
+            pid, process, _, _, job = _create_process_as_user(
+                self._h_token,
+                list(command),
+                cwd,
+                env,
+                stdio=handles,
+                cap_psid=self._cap_psid,
+            )
+        finally:
+            for handle in set(handles):
+                if handle is not None:
+                    os.set_handle_inheritable(handle, False)
+
+        return WindowsSandboxProcess(pid, process, job)
 
     def _wait_and_read(
         self,

@@ -78,6 +78,10 @@ class WindowsAppContainerIsolator(ProcessIsolator):
                     writable=True,
                 ),
                 MountSpec(
+                    str(record.working_dir / ".qwenpaw"),
+                    writable=True,
+                ),
+                MountSpec(
                     str(record.working_dir / "appdata" / "local"),
                     writable=True,
                 ),
@@ -149,7 +153,7 @@ class WindowsAppContainerIsolator(ProcessIsolator):
             raise ProcessIsolationError(
                 f"Windows boundary is not prepared: {record.runtime_id}",
             )
-        if isinstance(boundary.sandbox,WindowsAppContainerSandbox):
+        if hasattr(boundary.sandbox,'spawn_process'):
             return boundary.sandbox.spawn_process(
                 launch.command,
                 cwd=str(record.working_dir),

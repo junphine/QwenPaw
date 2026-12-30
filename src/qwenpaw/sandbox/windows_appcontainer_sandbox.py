@@ -50,6 +50,7 @@ from .windows_unelevated_sandbox import (
 )
 
 from ._cleanup_logging import cleanup_errors, cleanup_logging
+from .windows_process import WindowsSandboxProcess
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +73,6 @@ _CAPABILITY_SIDS: Dict[str, str] = {
 # Win32 constants (AppContainer-specific only; shared ones via _WC)
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
-_WAIT_OBJECT_0 = 0
-_INFINITE = 0xFFFFFFFF
 _HRESULT_ERROR_ALREADY_EXISTS = (
     0x800700B7  # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS=183)
 )
@@ -540,97 +539,6 @@ def _create_process_in_appcontainer(
         kernel32.LocalFree(psid)
 
     return (pi.dwProcessId, pi.hProcess, stdout_read, stderr_read)
-
-
-class WindowsSandboxProcess:
-    """Long-running native process with optional Windows Job ownership."""
-
-    def __init__(
-        self,
-        pid: int,
-        process_handle: ctypes.wintypes.HANDLE,
-        job_handle: ctypes.wintypes.HANDLE | None,
-    ) -> None:
-        self.pid = pid
-        self._process_handle = process_handle
-        self._job_handle = job_handle
-        self.returncode: int | None = None
-
-    def poll(self) -> int | None:
-        """Return the process exit code without blocking."""
-        if self.returncode is not None:
-            return self.returncode
-        kernel32 = _get_kernel32()
-        result = kernel32.WaitForSingleObject(self._process_handle, 0)
-        if result == _WC.WAIT_TIMEOUT:
-            return None
-        if result != _WAIT_OBJECT_0:
-            raise OSError(
-                f"WaitForSingleObject failed: error={ctypes.get_last_error()}",
-            )
-        return self._finish()
-
-    def terminate(self) -> None:
-        """Terminate the owned process or its complete Job Object tree."""
-        if self.poll() is not None:
-            return
-        kernel32 = _get_kernel32()
-        terminated = (
-            kernel32.TerminateJobObject(self._job_handle, 1)
-            if self._job_handle
-            else kernel32.TerminateProcess(self._process_handle, 1)
-        )
-        if not terminated:
-            raise OSError(
-                f"Process termination failed: error={ctypes.get_last_error()}",
-            )
-
-    def kill(self) -> None:
-        """Force termination using the native process ownership."""
-        self.terminate()
-
-    def wait(self, timeout: float | None = None) -> int:
-        """Wait for the root process and close retained Win32 handles."""
-        if self.returncode is not None:
-            return self.returncode
-        timeout_ms = (
-            _INFINITE
-            if timeout is None
-            else max(0, min(int(timeout * 1000), _INFINITE - 1))
-        )
-        kernel32 = _get_kernel32()
-        result = kernel32.WaitForSingleObject(
-            self._process_handle,
-            timeout_ms,
-        )
-        if result == _WC.WAIT_TIMEOUT:
-            raise subprocess.TimeoutExpired(
-                cmd=f"Sandbox process {self.pid}",
-                timeout=timeout or 0,
-            )
-        if result != _WAIT_OBJECT_0:
-            raise OSError(
-                f"WaitForSingleObject failed: error={ctypes.get_last_error()}",
-            )
-        return self._finish()
-
-    def _finish(self) -> int:
-        kernel32 = _get_kernel32()
-        exit_code = ctypes.wintypes.DWORD(0)
-        if not kernel32.GetExitCodeProcess(
-            self._process_handle,
-            ctypes.byref(exit_code),
-        ):
-            raise OSError(
-                f"GetExitCodeProcess failed: error={ctypes.get_last_error()}",
-            )
-        self.returncode = int(exit_code.value)
-        if self._job_handle:
-            kernel32.CloseHandle(self._job_handle)
-        kernel32.CloseHandle(self._process_handle)
-        self._job_handle = None
-        self._process_handle = None
-        return self.returncode
 
 
 def _spawn_managed_process_in_appcontainer(
