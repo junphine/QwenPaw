@@ -1,0 +1,74 @@
+stages:
+  - build
+  - test
+  - review
+
+workflow:
+  rules:
+    # 有打开的 MR 时，抑制 push 流水线，避免同一提交跑两遍
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  LINT_EXT_REGEX: '\.(py|java|js|jsx|ts|tsx|go)$'
+
+build-job:
+  stage: build
+  tags:
+    - ai-dev
+  variables:
+    PR_REPO: $CI_PROJECT_PATH
+  script:
+    - echo "Compiling the code..."
+    - python3 /data/gitlab-runner/scripts/build_runner.py
+    - echo "Compile complete."
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+ai-code-review:
+  stage: review
+  image: python:3.12-slim
+  tags:
+    - ai-prod
+  variables:
+    PR_NUMBER: $CI_MERGE_REQUEST_IID
+    PR_REPO: $CI_PROJECT_PATH
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  before_script:
+    - bash /data/gitlab-runner/scripts/setup_review_workspace.sh
+  script:
+    - echo "Running Code review..."
+    - python3 /data/gitlab-runner/scripts/review_runner.py
+
+lint-test-job:
+  stage: test
+  tags:
+    - ai-dev
+  variables:
+    PR_REPO: $CI_PROJECT_PATH
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "web"
+  before_script:
+    - bash /data/gitlab-runner/scripts/setup_review_workspace.sh
+  script:
+    - |
+      set -e
+      if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+        BASE="$CI_COMMIT_BEFORE_SHA"
+      else
+        git fetch origin "$CI_DEFAULT_BRANCH" --depth=100
+        BASE="origin/$CI_DEFAULT_BRANCH"
+      fi
+
+      CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE" HEAD | grep -E "$LINT_EXT_REGEX" || true)
+      if [ -z "$CHANGED" ]; then echo "无变更文件"; exit 0; fi
+
+      echo "待检查："; echo "$CHANGED"
+      export CHANGED_FILES="$CHANGED"
+      python3 /data/gitlab-runner/scripts/lint_test_runner.py
